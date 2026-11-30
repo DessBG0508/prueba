@@ -12,6 +12,7 @@ import {
   AlertCircle,
   FileText,
   Search,
+  UserX,
 } from "lucide-react";
 
 interface ListaSolicitudesProps {
@@ -19,6 +20,8 @@ interface ListaSolicitudesProps {
   onSelectCita: (cita: SolicitudCita) => void;
   onAceptarCita: (citaId: string) => Promise<void>;
   onCancelarCita: (citaId: string) => void;
+  onAsistioCita?: (citaId: string) => Promise<void> | void;
+  onNoAsistioCita?: (citaId: string) => Promise<void> | void;
   isLoading?: boolean;
 }
 
@@ -27,6 +30,8 @@ export const ListaSolicitudes: React.FC<ListaSolicitudesProps> = ({
   onSelectCita,
   onAceptarCita,
   onCancelarCita,
+  onAsistioCita,
+  onNoAsistioCita,
   isLoading = false,
 }) => {
   const [filtroEstado, setFiltroEstado] = useState<string>("all");
@@ -207,27 +212,51 @@ export const ListaSolicitudes: React.FC<ListaSolicitudesProps> = ({
                         <span>Detalle</span>
                       </button>
 
-                      {/* Botones de acción directa si está pendiente */}
+                      {/* Botón de aceptación directa si está pendiente */}
                       {esPendiente && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => onAceptarCita(item.id)}
-                            className="inline-flex items-center gap-1 rounded-xl bg-teal px-3 py-1.5 text-xs font-bold text-white hover:bg-teal/90 shadow-xs"
-                          >
-                            <Check className="size-3.5" />
-                            <span>Aceptar</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onCancelarCita(item.id)}
-                            className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/40 dark:bg-rose-950/20 dark:text-rose-300"
-                          >
-                            <X className="size-3.5" />
-                            <span>Cancelar</span>
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => onAceptarCita(item.id)}
+                          className="inline-flex items-center gap-1 rounded-xl bg-teal px-3 py-1.5 text-xs font-bold text-white hover:bg-teal/90 shadow-xs"
+                        >
+                          <Check className="size-3.5" />
+                          <span>Aceptar</span>
+                        </button>
                       )}
+
+                      {onAsistioCita && (
+                        <button
+                          type="button"
+                          onClick={() => onAsistioCita(item.id)}
+                          disabled={item.estado === "completada"}
+                          className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 shadow-xs"
+                        >
+                          <Check className="size-3.5" />
+                          <span>Asistió</span>
+                        </button>
+                      )}
+
+                      {onNoAsistioCita && (
+                        <button
+                          type="button"
+                          onClick={() => onNoAsistioCita(item.id)}
+                          disabled={item.estado === "no_asistio"}
+                          className="inline-flex items-center gap-1 rounded-xl border border-purple-200 bg-purple-50 px-2.5 py-1.5 text-xs font-semibold text-purple-700 hover:bg-purple-100 disabled:opacity-50 dark:border-purple-900/40 dark:bg-purple-950/20 dark:text-purple-300"
+                        >
+                          <UserX className="size-3.5" />
+                          <span>No asistió</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => onCancelarCita(item.id)}
+                        disabled={item.estado === "cancelada"}
+                        className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900/40 dark:bg-rose-950/20 dark:text-rose-300"
+                      >
+                        <X className="size-3.5" />
+                        <span>Cancelar</span>
+                      </button>
                     </div>
                   </div>
                 );

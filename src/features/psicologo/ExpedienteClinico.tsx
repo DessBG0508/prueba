@@ -197,30 +197,51 @@ export const ExpedienteClinico: React.FC<ExpedienteClinicoProps> = ({
 
       // B. Cargar respuestas_tamizaje para armar historial automático
       try {
-        const { data: tamizajesData } = await supabase
+        let { data: tamizajesData, error: tamErr } = await supabase
           .from("respuestas_tamizaje")
           .select("*")
           .eq("folio", folio)
           .order("creado_en", { ascending: false })
-          .limit(5);
+          .limit(10);
 
-        if (tamizajesData && tamizajesData.length > 0) {
+        if (tamErr) {
+          const fallback = await supabase
+            .from("respuestas_tamizaje")
+            .select("*")
+            .eq("folio", folio)
+            .order("created_at", { ascending: false })
+            .limit(10);
+          tamizajesData = fallback.data;
+          tamErr = fallback.error;
+        }
+
+        if (!tamErr && tamizajesData && tamizajesData.length > 0) {
           const resumenItems = tamizajesData.map((t: Record<string, unknown>) => {
-            const fechaStr = t.creado_en
-              ? new Date(String(t.creado_en)).toLocaleDateString("es-MX", {
+            const rawDate = t.creado_en ?? t.created_at;
+            const fechaStr = rawDate
+              ? new Date(String(rawDate)).toLocaleDateString("es-MX", {
                   day: "2-digit",
                   month: "short",
                 })
               : "reciente";
-            const gadVal = t.gad7_total ?? t.gad_total ?? 14;
-            const phqVal = t.phq9_total ?? t.phq_total ?? 9;
-            const item9Val = t.item9 ?? 1;
-            const niv = String(t.nivel || t.ultimo_nivel || "rojo");
+            const niv = String(t.nivel || t.ultimo_nivel || "verde");
+            if (t.instrumento) {
+              const inst = String(t.instrumento);
+              const tot = t.total ?? 0;
+              const item9Text =
+                inst === "PHQ9" && t.item9 !== null && t.item9 !== undefined
+                  ? `, item9=${t.item9}`
+                  : "";
+              return `${fechaStr} (${inst}: ${tot}${item9Text}, ${niv})`;
+            }
+            const gadVal = t.gad7_total ?? t.gad_total ?? 0;
+            const phqVal = t.phq9_total ?? t.phq_total ?? 0;
+            const item9Val = t.item9 ?? 0;
             return `${fechaStr} (GAD-7: ${gadVal}, PHQ-9: ${phqVal}, item9=${item9Val}, ${niv})`;
           });
 
           setHistorialTamizajesTexto(
-            `El paciente tiene ${tamizajesData.length} tamizajes registrados: ${resumenItems.join(
+            `El paciente tiene ${tamizajesData.length} registros de tamizaje: ${resumenItems.join(
               ", ",
             )}. Tendencia: evolución registrada en el expediente.`,
           );

@@ -483,7 +483,7 @@ export async function getDirectivoDashboardData(
   try {
     const { data: tamizajeRows, error: tamErr } = await supabase
       .from("respuestas_tamizaje")
-      .select("nivel, folio, created_at");
+      .select("nivel, folio");
 
     if (!tamErr && Array.isArray(tamizajeRows)) {
       const filteredRows =
@@ -497,10 +497,23 @@ export async function getDirectivoDashboardData(
                 : false;
             });
 
-      if (filteredRows.length > 0) {
-        totalTamizados = filteredRows.length;
-        const v = filteredRows.filter((r) => String(r.nivel).toLowerCase() === "verde").length;
-        const a = filteredRows.filter((r) => String(r.nivel).toLowerCase() === "amarillo").length;
+      // Agrupar filas GAD7/PHQ9 por folio tomando el nivel de mayor severidad
+      const levelRank: Record<string, number> = { verde: 0, amarillo: 1, rojo: 2 };
+      const byFolio = new Map<string, string>();
+      filteredRows.forEach((row, idx) => {
+        const key = row.folio ? String(row.folio) : `__row_${idx}`;
+        const niv = String(row.nivel || "verde").toLowerCase();
+        const prev = byFolio.get(key);
+        if (!prev || (levelRank[niv] ?? 0) > (levelRank[prev] ?? 0)) {
+          byFolio.set(key, niv);
+        }
+      });
+
+      const nivelesUnicos = Array.from(byFolio.values());
+      if (nivelesUnicos.length > 0) {
+        totalTamizados = nivelesUnicos.length;
+        const v = nivelesUnicos.filter((n) => n === "verde").length;
+        const a = nivelesUnicos.filter((n) => n === "amarillo").length;
         pctVerde = Math.round((v / totalTamizados) * 100);
         pctAmarillo = Math.round((a / totalTamizados) * 100);
         pctRojo = Math.max(0, 100 - pctVerde - pctAmarillo);
@@ -662,20 +675,34 @@ export async function getDirectivoInstitutionalStats(
   try {
     const { data: tamizajeRows, error: tamErr } = await supabase
       .from("respuestas_tamizaje")
-      .select("nivel");
+      .select("nivel, folio");
     if (
       !tamErr &&
       Array.isArray(tamizajeRows) &&
       tamizajeRows.length > 0 &&
       careerFilter === "all"
     ) {
-      const total = tamizajeRows.length;
-      const v = tamizajeRows.filter((r) => String(r.nivel).toLowerCase() === "verde").length;
-      const a = tamizajeRows.filter((r) => String(r.nivel).toLowerCase() === "amarillo").length;
-      totalTamizados = total;
-      pctVerde = Math.round((v / total) * 100);
-      pctAmarillo = Math.round((a / total) * 100);
-      pctRojo = Math.max(0, 100 - pctVerde - pctAmarillo);
+      const levelRank: Record<string, number> = { verde: 0, amarillo: 1, rojo: 2 };
+      const byFolio = new Map<string, string>();
+      tamizajeRows.forEach((r, idx) => {
+        const key = r.folio ? String(r.folio) : `__row_${idx}`;
+        const niv = String(r.nivel || "verde").toLowerCase();
+        const prev = byFolio.get(key);
+        if (!prev || (levelRank[niv] ?? 0) > (levelRank[prev] ?? 0)) {
+          byFolio.set(key, niv);
+        }
+      });
+
+      const nivelesUnicos = Array.from(byFolio.values());
+      const total = nivelesUnicos.length;
+      if (total > 0) {
+        const v = nivelesUnicos.filter((n) => n === "verde").length;
+        const a = nivelesUnicos.filter((n) => n === "amarillo").length;
+        totalTamizados = total;
+        pctVerde = Math.round((v / total) * 100);
+        pctAmarillo = Math.round((a / total) * 100);
+        pctRojo = Math.max(0, 100 - pctVerde - pctAmarillo);
+      }
     }
   } catch {
     // Usar agregados base

@@ -340,7 +340,7 @@ export function SemaforoPacientes() {
 
       if (error) {
         console.error("Error en RPC liberar_paciente:", error);
-        toast.error("No se pudo liberar. Verifica permisos.");
+        toast.error(error.message || "No se pudo liberar. Verifica permisos.");
         return;
       }
 
@@ -355,7 +355,7 @@ export function SemaforoPacientes() {
       }
     } catch (err) {
       console.error("Fallo inesperado al liberar paciente:", err);
-      toast.error("No se pudo liberar. Verifica permisos.");
+      toast.error(err instanceof Error ? err.message : "No se pudo liberar. Verifica permisos.");
     } finally {
       setIsLiberando(false);
     }

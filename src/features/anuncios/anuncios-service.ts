@@ -600,7 +600,7 @@ export async function getStudentLatestRiskLevel(
         .maybeSingle();
 
       if (paciente?.folio) {
-        const { data: resp } = await supabase
+        const { data: resp, error: respErr } = await supabase
           .from("respuestas_tamizaje")
           .select("nivel")
           .eq("folio", paciente.folio)
@@ -608,7 +608,19 @@ export async function getStudentLatestRiskLevel(
           .limit(1)
           .maybeSingle();
 
-        const nivel = String(resp?.nivel || "").toLowerCase();
+        let resolvedResp = resp;
+        if (respErr) {
+          const fallback = await supabase
+            .from("respuestas_tamizaje")
+            .select("nivel")
+            .eq("folio", paciente.folio)
+            .order("creado_en", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          resolvedResp = fallback.data;
+        }
+
+        const nivel = String(resolvedResp?.nivel || "").toLowerCase();
         if (nivel === "rojo" || nivel === "amarillo" || nivel === "verde") {
           return nivel;
         }

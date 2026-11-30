@@ -3,6 +3,9 @@ import type { UserRole } from "./types";
 export type NotificationType =
   | "alerta_roja"
   | "alerta_amarilla"
+  | "cita_pendiente"
+  | "no_asistio"
+  | "sin_cita"
   | "cita_nueva"
   | "cita_recordatorio"
   | "checkin_nuevo"

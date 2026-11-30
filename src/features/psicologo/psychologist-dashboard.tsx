@@ -59,7 +59,13 @@ import {
 } from "@/lib/psychologist-store";
 import { supabase, hasRealSupabaseSession, isDemoUserId, UUID_REGEX } from "@/lib/supabase";
 import { getSolicitudesPsicologo } from "../agenda/agenda-service";
-import type { CaseSummary, RiskLevel, CaseStatus, Appointment } from "@/lib/types";
+import type {
+  CaseSummary,
+  RiskLevel,
+  CaseStatus,
+  Appointment,
+  AppointmentStatus,
+} from "@/lib/types";
 
 const riskStyles: Record<
   RiskLevel,
@@ -289,29 +295,43 @@ export function PsychologistDashboard() {
     const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
     try {
       let dbError: string | null = null;
+      let hasExplicitDbError = false;
 
       if (UUID_REGEX.test(caseId)) {
-        const { error } = await supabase
+        const { data: updData, error } = await supabase
           .from("pacientes")
           .update({ bloqueado: false })
-          .eq("id", caseId);
-        if (error) dbError = error.message;
+          .eq("id", caseId)
+          .select("id");
+        if (error) {
+          dbError = error.message;
+          hasExplicitDbError = true;
+        } else if (!updData || updData.length === 0) {
+          dbError = "No se pudo liberar el paciente en la base de datos.";
+        }
       } else {
         const { data: rpcOk, error: rpcError } = await supabase.rpc("liberar_paciente", {
           p_folio: caseId,
         });
         if (rpcError || rpcOk !== true) {
-          const { error: updErr } = await supabase
+          if (rpcError) hasExplicitDbError = true;
+          const { data: updData, error: updErr } = await supabase
             .from("pacientes")
             .update({ bloqueado: false })
-            .eq("folio", caseId);
-          if (updErr) dbError = updErr.message;
+            .eq("folio", caseId)
+            .select("id");
+          if (updErr) {
+            dbError = updErr.message;
+            hasExplicitDbError = true;
+          } else if (!updData || updData.length === 0) {
+            dbError = rpcError?.message || "No se pudo liberar el paciente en la base de datos.";
+          }
         }
       }
 
       if (dbError) {
-        if (isRealSession) {
-          toast.error(`No se pudo liberar el paciente en Supabase: ${dbError}`);
+        if (hasExplicitDbError || isRealSession) {
+          toast.error(dbError);
           return;
         }
         console.warn("Aviso al actualizar bloqueo en Supabase:", dbError);
@@ -326,23 +346,106 @@ export function PsychologistDashboard() {
       }
       toast.success("Caso atendido: tamizaje liberado.");
     } catch (err) {
-      if (isRealSession) {
-        toast.error(
-          err instanceof Error ? err.message : "Error al liberar el paciente en Supabase.",
-        );
-        return;
-      }
-      console.warn("Error al liberar paciente:", err);
-      toast.success("Caso atendido: tamizaje liberado.");
+      toast.error(err instanceof Error ? err.message : "Error al liberar el paciente en Supabase.");
+      return;
     }
   };
 
   const refreshAppointments = async () => {
     const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
     if (isRealSession) {
+      const mapEstado = (estado?: string | null): AppointmentStatus => {
+        const normalized = (estado || "").toLowerCase().trim();
+        if (normalized === "completada" || normalized === "realizada") return "realizada";
+        if (normalized === "no_asistio") return "no_asistio";
+        if (normalized === "cancelada") return "cancelada";
+        if (normalized === "pendiente") return "pendiente";
+        return "confirmada";
+      };
+
+      const parseFecha = (fecha?: string | null): { date: string; timeSlot: string } => {
+        if (!fecha) return { date: "", timeSlot: "Por confirmar" };
+        const date = fecha.slice(0, 10);
+        if (fecha.includes("T") || fecha.includes(" ")) {
+          const parsed = new Date(fecha);
+          if (!Number.isNaN(parsed.getTime())) {
+            const hh = String(parsed.getHours()).padStart(2, "0");
+            const mm = String(parsed.getMinutes()).padStart(2, "0");
+            return { date, timeSlot: `${hh}:${mm}` };
+          }
+        }
+        return { date, timeSlot: "Horario de sesión" };
+      };
+
       try {
-        const solicitudes = await getSolicitudesPsicologo();
-        const mapped: Appointment[] = solicitudes.map((s) => ({
+        const [solicitudesRes, sesionesRes] = await Promise.allSettled([
+          getSolicitudesPsicologo(),
+          supabase
+            .from("sesiones")
+            .select("id, estudiante_id, psicologo_id, fecha, estado, modalidad, creado_en")
+            .order("fecha", { ascending: true }),
+        ]);
+
+        const sesionesRows =
+          sesionesRes.status === "fulfilled" && !sesionesRes.value.error
+            ? (sesionesRes.value.data ?? [])
+            : [];
+
+        const patientByUserId = new Map<string, { iniciales?: string; folio?: string }>();
+        if (sesionesRows.length > 0) {
+          const studentIds = Array.from(
+            new Set(
+              sesionesRows
+                .map((row) => row.estudiante_id)
+                .filter((id): id is string => typeof id === "string" && UUID_REGEX.test(id)),
+            ),
+          );
+          if (studentIds.length > 0) {
+            const { data: patientsData } = await supabase
+              .from("pacientes")
+              .select("user_id, iniciales, folio")
+              .in("user_id", studentIds);
+            if (Array.isArray(patientsData)) {
+              for (const p of patientsData) {
+                if (p.user_id) {
+                  patientByUserId.set(p.user_id, {
+                    iniciales: p.iniciales ?? undefined,
+                    folio: p.folio ?? undefined,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const mappedSesiones: Appointment[] = sesionesRows.map((row) => {
+          const { date, timeSlot } = parseFecha(row.fecha);
+          const studentInfo = row.estudiante_id
+            ? patientByUserId.get(row.estudiante_id)
+            : undefined;
+          return {
+            id: row.id,
+            date,
+            timeSlot,
+            modality: row.modalidad === "virtual" ? "virtual" : "presencial",
+            psychologistName: "Área de Psicología TESH",
+            psychologistRole: "Psicología Clínica",
+            locationOrLink:
+              row.modalidad === "virtual"
+                ? "Sesión en línea TESH"
+                : "Consultorio 3, Edificio de Bienestar Integral TESH",
+            status: mapEstado(row.estado),
+            createdAt: row.creado_en || row.fecha || new Date().toISOString(),
+            studentName: studentInfo?.iniciales
+              ? `Estudiante ${studentInfo.iniciales}`
+              : "Estudiante",
+            folioTamizaje: studentInfo?.folio,
+            sourceTable: "sesiones",
+          };
+        });
+
+        const solicitudes = solicitudesRes.status === "fulfilled" ? solicitudesRes.value : [];
+        const mappedSolicitudes: Appointment[] = solicitudes.map((s) => ({
           id: s.id,
           date: s.fecha_cita,
           timeSlot: s.hora_cita,
@@ -350,21 +453,24 @@ export function PsychologistDashboard() {
           psychologistName: "Área de Psicología TESH",
           psychologistRole: "Psicología Clínica",
           locationOrLink: "Consultorio 3, Edificio de Bienestar Integral TESH",
-          status:
-            s.estado === "completada"
-              ? "realizada"
-              : s.estado === "cancelada"
-                ? "cancelada"
-                : s.estado === "pendiente"
-                  ? "pendiente"
-                  : "confirmada",
+          status: mapEstado(s.estado),
           createdAt: s.created_at || new Date().toISOString(),
           studentName: s.nombre_estudiante || s.iniciales_estudiante || "Estudiante",
           folioTamizaje: s.folio_tamizaje || s.folio,
           serviceType: s.tipo_servicio,
           notes: s.motivo,
+          sourceTable: "solicitudes_cita",
         }));
-        setAppointments(mapped);
+
+        const seenIds = new Set<string>();
+        const merged: Appointment[] = [];
+        for (const apt of [...mappedSesiones, ...mappedSolicitudes]) {
+          if (!seenIds.has(apt.id)) {
+            seenIds.add(apt.id);
+            merged.push(apt);
+          }
+        }
+        setAppointments(merged);
       } catch {
         setAppointments([]);
       }

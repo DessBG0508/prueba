@@ -80,7 +80,8 @@ export interface CaseSummary {
 }
 
 export type AppointmentModality = "presencial" | "en-linea";
-export type AppointmentStatus = "confirmada" | "pendiente" | "realizada" | "cancelada";
+export type AppointmentStatus =
+  "confirmada" | "pendiente" | "realizada" | "no_asistio" | "cancelada";
 
 export interface Appointment {
   id: string;
@@ -99,6 +100,7 @@ export interface Appointment {
   // TODO(Supabase): mapear a solicitudes_cita.folio_tamizaje
   folio_tamizaje?: string;
   serviceType?: "TERAPIA PSICOLÓGICA" | "ORIENTACIÓN" | "CONSEJERÍA" | string;
+  sourceTable?: "sesiones" | "solicitudes_cita";
 }
 
 export type ResourceCategory = "Ansiedad" | "Estrés" | "Sueño" | "Ánimo" | "Respiración";

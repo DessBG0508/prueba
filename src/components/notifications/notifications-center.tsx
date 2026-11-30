@@ -4,12 +4,15 @@ import {
   Bell,
   CheckCheck,
   Calendar,
+  CalendarX,
+  Clock,
   ShieldAlert,
   AlertTriangle,
   Sparkles,
   Info,
   ChevronRight,
   Inbox,
+  UserX,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -67,6 +70,7 @@ export function NotificationsCenter({
   const { user } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [dbAlerts, setDbAlerts] = useState<AppNotification[]>([]);
   const [studentAlerts, setStudentAlerts] = useState<AlertaInasistencia[]>([]);
   const [filter, setFilter] = useState<"all" | "alerts" | "citas">("all");
   const [redAlertsViewCount, setRedAlertsViewCount] = useState<number | null>(null);
@@ -155,11 +159,101 @@ export function NotificationsCenter({
     return () => clearInterval(interval);
   }, [role, loadStudentAlerts]);
 
+  const fetchDbAlertsForPsychologist = useCallback(async () => {
+    if (role !== "psicologo") return;
+    try {
+      let { data, error } = await supabase
+        .from("alertas")
+        .select("id, tipo, mensaje, atendida, paciente_id, fecha")
+        .eq("atendida", false)
+        .order("fecha", { ascending: false });
+
+      if (error) {
+        const fallback = await supabase
+          .from("alertas")
+          .select("id, tipo, mensaje, atendida, paciente_id")
+          .eq("atendida", false);
+        data = fallback.data as typeof data;
+        error = fallback.error;
+      }
+
+      if (!error && Array.isArray(data)) {
+        const mapped: AppNotification[] = data.map((row) => {
+          const rawTipo = String(row.tipo || "").toLowerCase();
+          let mappedType: AppNotification["type"] = "alerta_amarilla";
+          let title = "Alerta clínica";
+          let priority: AppNotification["priority"] = "media";
+          let actionLabel = "Revisar";
+
+          if (rawTipo === "cita_pendiente") {
+            mappedType = "cita_pendiente";
+            title = "Cita pendiente";
+            priority = "media";
+            actionLabel = "Ver en agenda";
+          } else if (rawTipo === "no_asistio") {
+            mappedType = "no_asistio";
+            title = "No asistió a cita";
+            priority = "alta";
+            actionLabel = "Ver en agenda";
+          } else if (rawTipo === "sin_cita") {
+            mappedType = "sin_cita";
+            title = "Paciente sin cita";
+            priority = "alta";
+            actionLabel = "Agendar cita";
+          } else if (
+            rawTipo === "alerta_roja" ||
+            rawTipo === "item9_positivo" ||
+            rawTipo === "phq9_grave" ||
+            rawTipo === "gad7_grave" ||
+            rawTipo === "emergencia"
+          ) {
+            mappedType = "alerta_roja";
+            title = "Alerta Prioritaria — Nivel Rojo";
+            priority = "alta";
+            actionLabel = "Atender caso";
+          } else if (rawTipo === "seguimiento_amarillo" || rawTipo === "alerta_amarilla") {
+            mappedType = "alerta_amarilla";
+            title = "Seguimiento preventivo";
+            priority = "media";
+            actionLabel = "Ver caso";
+          }
+
+          const fechaStr = row.fecha
+            ? new Date(String(row.fecha)).toLocaleDateString("es-MX", {
+                day: "2-digit",
+                month: "short",
+              })
+            : "Reciente";
+
+          return {
+            id: `db-alerta::${row.id}`,
+            recipientRole: "psicologo",
+            type: mappedType,
+            title,
+            message: String(row.mensaje || ""),
+            timestamp: fechaStr,
+            read: Boolean(row.atendida),
+            priority,
+            caseId: row.paciente_id ? String(row.paciente_id) : undefined,
+            actionLabel,
+          };
+        });
+        setDbAlerts(mapped);
+      }
+    } catch {
+      // Ignorar fallos transitorios
+    }
+  }, [role]);
+
   useEffect(() => {
     if (role !== "psicologo") return;
     fetchRedAlertsFromView();
+    fetchDbAlertsForPsychologist();
 
-    const interval = setInterval(fetchRedAlertsFromView, 10000);
+    const interval = setInterval(() => {
+      fetchRedAlertsFromView();
+      fetchDbAlertsForPsychologist();
+    }, 10000);
 
     const channel = supabase
       .channel("psicologo-notifs-para-psicologo")
@@ -173,13 +267,16 @@ export function NotificationsCenter({
           fetchRedAlertsFromView();
         },
       )
+      .on("postgres_changes", { event: "*", schema: "public", table: "alertas" }, () => {
+        fetchDbAlertsForPsychologist();
+      })
       .subscribe();
 
     return () => {
       clearInterval(interval);
       supabase.removeChannel(channel);
     };
-  }, [role, fetchRedAlertsFromView]);
+  }, [role, fetchRedAlertsFromView, fetchDbAlertsForPsychologist]);
 
   const studentAlertNotifications: AppNotification[] =
     role === "estudiante"
@@ -202,12 +299,19 @@ export function NotificationsCenter({
         })
       : [];
 
-  const combinedNotifications = [...studentAlertNotifications, ...notifications];
+  const isAlertNotificationType = (type: AppNotification["type"]) =>
+    type === "alerta_roja" ||
+    type === "alerta_amarilla" ||
+    type === "cita_pendiente" ||
+    type === "no_asistio" ||
+    type === "sin_cita";
+
+  const combinedNotifications = [...studentAlertNotifications, ...dbAlerts, ...notifications];
   const unreadCount = combinedNotifications.filter((n) => !n.read).length;
 
   const filteredNotifications = combinedNotifications.filter((n) => {
     if (filter === "alerts") {
-      return n.type === "alerta_roja" || n.type === "alerta_amarilla";
+      return isAlertNotificationType(n.type);
     }
     if (filter === "citas") {
       return n.type === "cita_nueva" || n.type === "cita_recordatorio";
@@ -223,6 +327,12 @@ export function NotificationsCenter({
       setStudentAlerts((prev) => prev.filter((a) => a.id !== realId));
       return;
     }
+    if (id.startsWith("db-alerta::")) {
+      const realId = id.replace("db-alerta::", "");
+      await supabase.from("alertas").update({ atendida: true }).eq("id", realId);
+      setDbAlerts((prev) => prev.filter((a) => a.id !== id));
+      return;
+    }
     markNotificationAsRead(id);
     loadNotifications();
   };
@@ -232,6 +342,11 @@ export function NotificationsCenter({
       await markStudentAlertaAsRead(alerta.id);
     }
     setStudentAlerts([]);
+    if (dbAlerts.length > 0) {
+      const ids = dbAlerts.map((a) => a.id.replace("db-alerta::", ""));
+      await supabase.from("alertas").update({ atendida: true }).in("id", ids);
+      setDbAlerts([]);
+    }
     markAllNotificationsAsRead(role);
     loadNotifications();
     toast.success("Todas las notificaciones marcadas como leídas");
@@ -242,6 +357,11 @@ export function NotificationsCenter({
     if (notif.id.startsWith("student-alerta::")) {
       setIsOpen(false);
       navigate({ to: "/citas" });
+      return;
+    }
+    if ((notif.type === "cita_pendiente" || notif.type === "no_asistio") && onOpenAgenda) {
+      setIsOpen(false);
+      onOpenAgenda();
       return;
     }
     if (notif.caseId && onSelectCase) {
@@ -263,6 +383,12 @@ export function NotificationsCenter({
         return <ShieldAlert className="size-5 text-rose-600" />;
       case "alerta_amarilla":
         return <AlertTriangle className="size-5 text-amber-600" />;
+      case "cita_pendiente":
+        return <Clock className="size-5 text-amber-600 dark:text-amber-400" />;
+      case "no_asistio":
+        return <UserX className="size-5 text-purple-600 dark:text-purple-400" />;
+      case "sin_cita":
+        return <CalendarX className="size-5 text-orange-600 dark:text-orange-400" />;
       case "cita_nueva":
       case "cita_recordatorio":
         return <Calendar className="size-5 text-teal" />;
@@ -385,7 +511,8 @@ export function NotificationsCenter({
                 filter === "alerts" ? "bg-rose-500 text-white" : "bg-card/70"
               }`}
             >
-              Alertas ({combinedNotifications.filter((n) => n.type.startsWith("alerta")).length})
+              Alertas ({combinedNotifications.filter((n) => isAlertNotificationType(n.type)).length}
+              )
             </Button>
             <Button
               size="sm"
@@ -414,27 +541,41 @@ export function NotificationsCenter({
           ) : (
             filteredNotifications.map((notif) => {
               const isAlert = notif.type === "alerta_roja";
+              const isCitaPendiente = notif.type === "cita_pendiente";
+              const isNoAsistio = notif.type === "no_asistio";
+              const isSinCita = notif.type === "sin_cita";
+              const cardClass = notif.read
+                ? "bg-card/50 border-border/50 hover:bg-card hover:border-border"
+                : isAlert
+                  ? "bg-rose-50/70 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/50 shadow-sm"
+                  : isCitaPendiente
+                    ? "bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/50 shadow-sm"
+                    : isNoAsistio
+                      ? "bg-purple-50/70 dark:bg-purple-950/20 border-purple-200 dark:border-purple-900/50 shadow-sm"
+                      : isSinCita
+                        ? "bg-orange-50/70 dark:bg-orange-950/20 border-orange-200 dark:border-orange-900/50 shadow-sm"
+                        : "bg-lavender-soft/70 border-accent/20 shadow-sm";
+              const iconContainerClass = isAlert
+                ? "bg-rose-100 dark:bg-rose-900/40"
+                : isCitaPendiente
+                  ? "bg-amber-100 dark:bg-amber-900/40"
+                  : isNoAsistio
+                    ? "bg-purple-100 dark:bg-purple-900/40"
+                    : isSinCita
+                      ? "bg-orange-100 dark:bg-orange-900/40"
+                      : notif.type.startsWith("cita")
+                        ? "bg-teal/15"
+                        : "bg-accent/15";
+
               return (
                 <div
                   key={notif.id}
                   onClick={() => handleAction(notif)}
-                  className={`relative p-3.5 rounded-2xl border transition-all cursor-pointer group ${
-                    notif.read
-                      ? "bg-card/50 border-border/50 hover:bg-card hover:border-border"
-                      : isAlert
-                        ? "bg-rose-50/70 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/50 shadow-sm"
-                        : "bg-lavender-soft/70 border-accent/20 shadow-sm"
-                  }`}
+                  className={`relative p-3.5 rounded-2xl border transition-all cursor-pointer group ${cardClass}`}
                 >
                   <div className="flex items-start gap-3">
                     <div
-                      className={`grid size-9 shrink-0 place-items-center rounded-xl ${
-                        isAlert
-                          ? "bg-rose-100 dark:bg-rose-900/40"
-                          : notif.type.startsWith("cita")
-                            ? "bg-teal/15"
-                            : "bg-accent/15"
-                      }`}
+                      className={`grid size-9 shrink-0 place-items-center rounded-xl ${iconContainerClass}`}
                     >
                       {renderIcon(notif.type)}
                     </div>

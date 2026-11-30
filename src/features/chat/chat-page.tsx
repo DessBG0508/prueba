@@ -18,6 +18,7 @@ import {
   Copy,
   Ticket,
   Mic,
+  Calendar,
 } from "lucide-react";
 import { VoiceNoteRecorder } from "@/components/chat/voice-note-recorder";
 import {
@@ -73,6 +74,13 @@ export interface ChatSession {
   preview: string;
   messages: EliMessage[];
   screeningState: ScreeningState;
+}
+
+type ChatTamizajePayload = TamizajeSubmissionPayload & { folio?: string };
+
+function generateLocalFolio(): string {
+  const digits = Math.floor(100000 + Math.random() * 900000);
+  return `EQ-${digits}`;
 }
 
 // Limpiar versiones obsoletas y datos no-scoped residuales
@@ -175,6 +183,10 @@ export function ChatPage() {
 
   // RD-07: Bloqueo persistente desde la base de datos (Supabase)
   const [isBlockedByBackend, setIsBlockedByBackend] = useState(false);
+  const [blockedFolio, setBlockedFolio] = useState<string | null>(null);
+  const [blockedCitaStatus, setBlockedCitaStatus] = useState<
+    "sin_cita" | "pendiente" | "realizada" | "no_asistio"
+  >("sin_cita");
 
   // Inicializar sesiones scoped por usuario
   const [sessions, setSessions] = useState<ChatSession[]>(() => {
@@ -226,7 +238,7 @@ export function ChatPage() {
   const [showVoiceRecorder, setShowVoiceRecorder] = useState(false);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [pendingSubmissionPayload, setPendingSubmissionPayload] =
-    useState<TamizajeSubmissionPayload | null>(null);
+    useState<ChatTamizajePayload | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isSubmittingTamizajeRef = useRef(false);
@@ -356,12 +368,14 @@ export function ChatPage() {
         if (queryCompleted && isMounted) {
           if (patientRow && patientRow.bloqueado === true) {
             setIsBlockedByBackend(true);
+            setBlockedFolio(patientRow.folio || null);
             if (patientRow.folio) {
               setStoredUserFolio(authUserId, patientRow.folio, user?.email);
             }
           } else if (!patientRow || patientRow.bloqueado === false) {
             // FUENTE ÚNICA DE VERDAD: Si no hay registro en BD o bloqueado=false, NO hay gating
             setIsBlockedByBackend(false);
+            setBlockedFolio(null);
 
             setSessions((prevSessions) => {
               const hasCompleted = prevSessions.some((s) => s.screeningState?.step === "completed");
@@ -401,6 +415,103 @@ export function ChatPage() {
       isMounted = false;
     };
   }, [user?.id, user?.email, user?.name, user?.semestre, isDemoSession]);
+
+  useEffect(() => {
+    let isMounted = true;
+    if (!isEffectiveBlocked || isDemoSession) return;
+
+    async function loadBlockedCitaStatus() {
+      let authUserId = user?.id;
+      try {
+        const { data: authData } = await supabase.auth.getUser();
+        if (authData?.user?.id) {
+          authUserId = authData.user.id;
+        }
+      } catch {
+        // fallback to user?.id
+      }
+
+      const UUID_REGEX =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      if (!authUserId || !UUID_REGEX.test(authUserId)) return;
+
+      const folioRef = blockedFolio || getStoredUserFolio(authUserId, user?.email) || "";
+
+      try {
+        const [sesRes, solRes] = await Promise.allSettled([
+          supabase
+            .from("sesiones")
+            .select("estado, fecha, creado_en")
+            .eq("estudiante_id", authUserId)
+            .order("creado_en", { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          supabase
+            .from("solicitudes_cita")
+            .select("estado, fecha_cita, created_at, folio")
+            .eq("user_id", authUserId)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+        ]);
+
+        let sesRow =
+          sesRes.status === "fulfilled" && !sesRes.value.error ? sesRes.value.data : null;
+        if (sesRes.status === "fulfilled" && sesRes.value.error) {
+          const sesFallback = await supabase
+            .from("sesiones")
+            .select("estado, fecha")
+            .eq("estudiante_id", authUserId)
+            .order("fecha", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (!sesFallback.error) sesRow = sesFallback.data as typeof sesRow;
+        }
+
+        let solRow =
+          solRes.status === "fulfilled" && !solRes.value.error ? solRes.value.data : null;
+        if (!solRow && folioRef) {
+          const solByFolio = await supabase
+            .from("solicitudes_cita")
+            .select("estado, fecha_cita, created_at, folio")
+            .eq("folio", folioRef)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (!solByFolio.error) solRow = solByFolio.data;
+        }
+
+        const sesTime = sesRow ? new Date(sesRow.creado_en || sesRow.fecha || 0).getTime() : -1;
+        const solTime = solRow
+          ? new Date(solRow.created_at || solRow.fecha_cita || 0).getTime()
+          : -1;
+
+        const chosenEstado =
+          sesTime >= solTime && sesRow ? sesRow.estado : solRow ? solRow.estado : null;
+
+        const normalized = (chosenEstado || "").toLowerCase().trim();
+        let nextStatus: "sin_cita" | "pendiente" | "realizada" | "no_asistio" = "sin_cita";
+        if (normalized === "pendiente" || normalized === "confirmada") {
+          nextStatus = "pendiente";
+        } else if (normalized === "realizada" || normalized === "completada") {
+          nextStatus = "realizada";
+        } else if (normalized === "no_asistio") {
+          nextStatus = "no_asistio";
+        }
+
+        if (isMounted) {
+          setBlockedCitaStatus(nextStatus);
+        }
+      } catch {
+        // mantener estado por defecto
+      }
+    }
+
+    void loadBlockedCitaStatus();
+    return () => {
+      isMounted = false;
+    };
+  }, [isEffectiveBlocked, isDemoSession, user?.id, user?.email, blockedFolio]);
 
   // RECUPERACIÓN AUTOMÁTICA: Si el usuario respondió el reactivo 9 pero falta mostrar el mensaje final con el folio del servidor
   useEffect(() => {
@@ -448,6 +559,7 @@ export function ChatPage() {
       if (!existingFolio) {
         if (!pendingSubmissionPayload && !submissionError) {
           setPendingSubmissionPayload({
+            folio: generateLocalFolio(),
             paciente: {
               iniciales: st.paciente.iniciales || defaultPaciente.iniciales || "",
               edad: st.paciente.edad || 0,
@@ -561,7 +673,7 @@ export function ChatPage() {
   };
 
   // Invocación unificada a la Edge Function `tamizaje` con timeout de 30s y parseo tolerante
-  const invokeTamizajeWithTimeout = async (payload: TamizajeSubmissionPayload) => {
+  const invokeTamizajeWithTimeout = async (payload: ChatTamizajePayload) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30_000);
 
@@ -630,7 +742,10 @@ export function ChatPage() {
     setSubmissionError(null);
 
     try {
-      let finalPayload = pendingSubmissionPayload;
+      let finalPayload: ChatTamizajePayload = {
+        ...pendingSubmissionPayload,
+        folio: pendingSubmissionPayload.folio || screeningState.folio || generateLocalFolio(),
+      };
       if (finalPayload.user_id === undefined) {
         let currentUserId: string | null = null;
         try {
@@ -707,16 +822,23 @@ export function ChatPage() {
         recomendaciones,
       });
 
+      const localFolio = finalPayload.folio || "";
+      const officialFolio = serverFolio || localFolio;
+      const folioDiffers = Boolean(serverFolio && localFolio && serverFolio !== localFolio);
+
       const serverMensaje = extractSafeMensaje(parsed?.mensaje);
       let eliText = "";
       if (serverMensaje) {
+        const cleanedServerMensaje = folioDiffers
+          ? serverMensaje.split(localFolio).join(officialFolio)
+          : serverMensaje;
         eliText =
-          serverFolio && !serverMensaje.includes(serverFolio)
-            ? `${serverMensaje}\n\nTu folio de tamizaje es: ${serverFolio}`
-            : serverMensaje;
+          officialFolio && !cleanedServerMensaje.includes(officialFolio)
+            ? `${cleanedServerMensaje}\n\nTu folio de tamizaje es: ${officialFolio}`
+            : cleanedServerMensaje;
       } else {
         eliText = buildEliCompletionMessage({
-          folio: serverFolio,
+          folio: officialFolio,
           nivel: serverNivel,
           hasCrisisItem9: item9Score > 0,
           jsonOutput,
@@ -739,11 +861,18 @@ export function ChatPage() {
         timestamp: eliTimestamp,
       };
 
-      const finalMessages = [...messages, eliMsg];
+      const syncedMessages = folioDiffers
+        ? messages.map((m) =>
+            m.sender === "eli" && m.text.includes(localFolio)
+              ? { ...m, text: m.text.split(localFolio).join(officialFolio) }
+              : m,
+          )
+        : messages;
+      const finalMessages = [...syncedMessages, eliMsg];
 
       const userIdOrEmail = user?.id || user?.email;
-      if (serverFolio) {
-        setStoredUserFolio(userIdOrEmail || "", serverFolio);
+      if (officialFolio) {
+        setStoredUserFolio(userIdOrEmail || "", officialFolio, user?.email);
       }
 
       const updatedState: ScreeningState = {
@@ -752,7 +881,7 @@ export function ChatPage() {
         currentQuestionIndex: 8,
         gad7Items,
         phq9Items,
-        folio: serverFolio || undefined,
+        folio: officialFolio || undefined,
         nivel: serverNivel,
       };
 
@@ -773,6 +902,7 @@ export function ChatPage() {
         (serverNivel === "amarillo" || serverNivel === "rojo" || Boolean(nestedData?.bloqueado))
       ) {
         setIsBlockedByBackend(true);
+        setBlockedFolio(officialFolio || null);
       }
       toast.success("Tamizaje registrado correctamente");
 
@@ -1030,9 +1160,12 @@ export function ChatPage() {
         currentUserId = null;
       }
 
-      // Mantener exactamente el payload esperado: { paciente, GAD7, PHQ9, user_id }
-      const payloadWithUser: TamizajeSubmissionPayload = {
+      const localFolio = screeningState.folio || generateLocalFolio();
+
+      // Mantener exactamente el payload esperado: { folio, paciente, GAD7, PHQ9, user_id }
+      const payloadWithUser: ChatTamizajePayload = {
         ...stepResult.submissionPayload,
+        folio: localFolio,
         user_id: currentUserId,
       };
 
@@ -1087,16 +1220,22 @@ export function ChatPage() {
             })
           : undefined;
 
+        const officialFolio = serverFolio || localFolio;
+        const folioDiffers = Boolean(serverFolio && localFolio && serverFolio !== localFolio);
+
         const serverMensaje = extractSafeMensaje(parsed?.mensaje);
         let eliText = "";
         if (serverMensaje) {
+          const cleanedServerMensaje = folioDiffers
+            ? serverMensaje.split(localFolio).join(officialFolio)
+            : serverMensaje;
           eliText =
-            serverFolio && !serverMensaje.includes(serverFolio)
-              ? `${serverMensaje}\n\nTu folio de tamizaje es: ${serverFolio}`
-              : serverMensaje;
+            officialFolio && !cleanedServerMensaje.includes(officialFolio)
+              ? `${cleanedServerMensaje}\n\nTu folio de tamizaje es: ${officialFolio}`
+              : cleanedServerMensaje;
         } else {
           eliText = buildEliCompletionMessage({
-            folio: serverFolio,
+            folio: officialFolio,
             nivel: serverNivel,
             hasCrisisItem9: item9Score > 0,
             jsonOutput,
@@ -1119,17 +1258,24 @@ export function ChatPage() {
           timestamp: eliTimestamp,
         };
 
-        const finalMessages = [...newMessages, eliMsg];
+        const syncedMessages = folioDiffers
+          ? newMessages.map((m) =>
+              m.sender === "eli" && m.text.includes(localFolio)
+                ? { ...m, text: m.text.split(localFolio).join(officialFolio) }
+                : m,
+            )
+          : newMessages;
+        const finalMessages = [...syncedMessages, eliMsg];
 
         const userIdOrEmail = user?.id || user?.email;
-        if (serverFolio) {
-          setStoredUserFolio(userIdOrEmail || "", serverFolio);
+        if (officialFolio) {
+          setStoredUserFolio(userIdOrEmail || "", officialFolio, user?.email);
         }
 
         const updatedState: ScreeningState = {
           ...stepResult.nextState,
           step: "completed",
-          folio: serverFolio || undefined,
+          folio: officialFolio || undefined,
           nivel: serverNivel,
         };
 
@@ -1153,6 +1299,7 @@ export function ChatPage() {
           (serverNivel === "amarillo" || serverNivel === "rojo" || Boolean(nestedData?.bloqueado))
         ) {
           setIsBlockedByBackend(true);
+          setBlockedFolio(officialFolio || null);
         }
         toast.success("Tamizaje completado con éxito");
 
@@ -1359,11 +1506,72 @@ export function ChatPage() {
             <div className="grid size-8 shrink-0 place-items-center rounded-xl bg-amber-200/80 dark:bg-amber-800/80 text-amber-900 dark:text-amber-100">
               <ShieldAlert className="size-4.5" />
             </div>
-            <div className="flex-1 space-y-1">
+            <div className="flex-1 space-y-1.5">
               <p className="text-xs font-semibold leading-relaxed">
                 Tu tamizaje está en revisión. Un profesional lo revisará antes de permitir uno
                 nuevo. Si necesitas apoyo inmediato, las líneas de ayuda siguen disponibles.
               </p>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-white/80 dark:bg-amber-900/40 px-2 py-0.5 text-amber-950 dark:text-amber-100">
+                  Estado de tu cita:{" "}
+                  {blockedCitaStatus === "sin_cita"
+                    ? "Sin cita"
+                    : blockedCitaStatus === "pendiente"
+                      ? "Pendiente"
+                      : blockedCitaStatus === "realizada"
+                        ? "Realizada"
+                        : "No asistió"}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const folioToLoad =
+                      blockedFolio ||
+                      screeningState.folio ||
+                      getStoredUserFolio(user?.id, user?.email) ||
+                      "";
+                    if (folioToLoad && user?.id) {
+                      setStoredUserFolio(user.id, folioToLoad, user?.email);
+                    }
+                    navigate({
+                      to: "/citas",
+                      search: folioToLoad ? { folio: folioToLoad } : {},
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#6857E4] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#5746d8] transition-colors cursor-pointer shadow-xs"
+                >
+                  <Calendar className="size-3" />
+                  Agendar mi cita
+                </button>
+
+                {blockedCitaStatus === "no_asistio" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const folioToLoad =
+                        blockedFolio ||
+                        screeningState.folio ||
+                        getStoredUserFolio(user?.id, user?.email) ||
+                        "";
+                      if (folioToLoad && user?.id) {
+                        setStoredUserFolio(user.id, folioToLoad, user?.email);
+                      }
+                      navigate({
+                        to: "/citas",
+                        search: {
+                          ...(folioToLoad ? { folio: folioToLoad } : {}),
+                          reagendar: "1",
+                        },
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-purple-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-purple-700 transition-colors cursor-pointer shadow-xs"
+                  >
+                    <RotateCcw className="size-3" />
+                    Reagendar
+                  </button>
+                )}
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5 text-[11px] font-bold">
                 <div className="flex flex-wrap items-center gap-3">
                   <a
@@ -1483,8 +1691,8 @@ export function ChatPage() {
                     (msg.text.includes("folio") || msg.text.includes("EQ-")) &&
                     (() => {
                       const resolvedMsgFolio =
-                        msg.text.match(/EQ-\d{4}/)?.[0] ||
                         screeningState.folio ||
+                        msg.text.match(/EQ-[A-Z0-9-]{2,24}/)?.[0] ||
                         getStoredUserFolio(user?.id, user?.email) ||
                         "";
                       if (!resolvedMsgFolio) return null;

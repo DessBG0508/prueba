@@ -3,11 +3,11 @@ import {
   Calendar,
   Clock,
   MapPin,
-  Video,
   CheckCircle2,
   XCircle,
   CalendarPlus,
   AlertCircle,
+  UserX,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -24,11 +24,12 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   getStoredAppointments,
+  saveStoredAppointments,
   completeAppointment,
   cancelAppointment,
 } from "@/lib/psychologist-store";
 import { useAuth } from "@/lib/auth-context";
-import { hasRealSupabaseSession, isDemoUserId, UUID_REGEX } from "@/lib/supabase";
+import { supabase, hasRealSupabaseSession, isDemoUserId, UUID_REGEX } from "@/lib/supabase";
 import type { Appointment, AppointmentStatus } from "@/lib/types";
 import { ListaSolicitudes } from "./ListaSolicitudes";
 import { DetalleCita } from "./DetalleCita";
@@ -45,6 +46,7 @@ const statusStyles: Record<AppointmentStatus, { label: string; surface: string }
   confirmada: { label: "Confirmada", surface: "bg-teal/15 text-teal border-teal/30" },
   pendiente: { label: "Pendiente", surface: "bg-amber-100 text-amber-800 border-amber-300" },
   realizada: { label: "Realizada", surface: "bg-emerald-100 text-emerald-800 border-emerald-300" },
+  no_asistio: { label: "No asistió", surface: "bg-purple-100 text-purple-800 border-purple-300" },
   cancelada: { label: "Cancelada", surface: "bg-rose-100 text-rose-800 border-rose-300" },
 };
 
@@ -80,12 +82,26 @@ export function PsychologistAgenda({
   const [internalAppointments, setInternalAppointments] = useState<Appointment[]>(() =>
     isRealUser ? [] : getStoredAppointments(),
   );
+  const [sesionesAppointments, setSesionesAppointments] = useState<Appointment[]>([]);
 
-  const appointments = externalAppointments || internalAppointments;
+  const appointments = useMemo(() => {
+    const base = externalAppointments || internalAppointments;
+    if (sesionesAppointments.length === 0) return base;
+    const seen = new Set<string>();
+    const merged: Appointment[] = [];
+    for (const apt of [...sesionesAppointments, ...base]) {
+      if (!seen.has(apt.id)) {
+        seen.add(apt.id);
+        merged.push(apt);
+      }
+    }
+    return merged;
+  }, [sesionesAppointments, externalAppointments, internalAppointments]);
 
   const [filter, setFilter] = useState<"all" | "upcoming" | "past">("all");
   const [completingApt, setCompletingApt] = useState<Appointment | null>(null);
   const [cancellingApt, setCancellingApt] = useState<Appointment | null>(null);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
   const upcomingCount = useMemo(
     () => appointments.filter((a) => a.status === "confirmada" || a.status === "pendiente").length,
@@ -93,7 +109,10 @@ export function PsychologistAgenda({
   );
 
   const pastCount = useMemo(
-    () => appointments.filter((a) => a.status === "realizada" || a.status === "cancelada").length,
+    () =>
+      appointments.filter(
+        (a) => a.status === "realizada" || a.status === "no_asistio" || a.status === "cancelada",
+      ).length,
     [appointments],
   );
 
@@ -103,7 +122,7 @@ export function PsychologistAgenda({
         return a.status === "confirmada" || a.status === "pendiente";
       }
       if (filter === "past") {
-        return a.status === "realizada" || a.status === "cancelada";
+        return a.status === "realizada" || a.status === "no_asistio" || a.status === "cancelada";
       }
       return true;
     });
@@ -172,6 +191,102 @@ export function PsychologistAgenda({
   const [triggerAbandono, setTriggerAbandono] = useState(false);
   const [isLoadingSolicitudes, setIsLoadingSolicitudes] = useState(false);
 
+  const fetchSesiones = useCallback(async () => {
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
+    if (!isRealSession) {
+      setSesionesAppointments([]);
+      return;
+    }
+
+    try {
+      const { data: sesionesRows, error } = await supabase
+        .from("sesiones")
+        .select("id, estudiante_id, psicologo_id, fecha, estado, modalidad, creado_en")
+        .order("fecha", { ascending: true });
+
+      if (error || !Array.isArray(sesionesRows)) {
+        return;
+      }
+
+      const patientByUserId = new Map<string, { iniciales?: string; folio?: string }>();
+      const studentIds = Array.from(
+        new Set(
+          sesionesRows
+            .map((row) => row.estudiante_id)
+            .filter((id): id is string => typeof id === "string" && UUID_REGEX.test(id)),
+        ),
+      );
+
+      if (studentIds.length > 0) {
+        const { data: patientsData } = await supabase
+          .from("pacientes")
+          .select("user_id, iniciales, folio")
+          .in("user_id", studentIds);
+        if (Array.isArray(patientsData)) {
+          for (const p of patientsData) {
+            if (p.user_id) {
+              patientByUserId.set(p.user_id, {
+                iniciales: p.iniciales ?? undefined,
+                folio: p.folio ?? undefined,
+              });
+            }
+          }
+        }
+      }
+
+      const mapEstado = (estado?: string | null): AppointmentStatus => {
+        const normalized = (estado || "").toLowerCase().trim();
+        if (normalized === "completada" || normalized === "realizada") return "realizada";
+        if (normalized === "no_asistio") return "no_asistio";
+        if (normalized === "cancelada") return "cancelada";
+        if (normalized === "pendiente") return "pendiente";
+        return "confirmada";
+      };
+
+      const parseFecha = (fecha?: string | null): { date: string; timeSlot: string } => {
+        if (!fecha) return { date: "", timeSlot: "Por confirmar" };
+        const date = fecha.slice(0, 10);
+        if (fecha.includes("T") || fecha.includes(" ")) {
+          const parsed = new Date(fecha);
+          if (!Number.isNaN(parsed.getTime())) {
+            const hh = String(parsed.getHours()).padStart(2, "0");
+            const mm = String(parsed.getMinutes()).padStart(2, "0");
+            return { date, timeSlot: `${hh}:${mm}` };
+          }
+        }
+        return { date, timeSlot: "Horario de sesión" };
+      };
+
+      const mapped: Appointment[] = sesionesRows.map((row) => {
+        const { date, timeSlot } = parseFecha(row.fecha);
+        const studentInfo = row.estudiante_id ? patientByUserId.get(row.estudiante_id) : undefined;
+        return {
+          id: row.id,
+          date,
+          timeSlot,
+          modality: row.modalidad === "virtual" ? "virtual" : "presencial",
+          psychologistName: "Área de Psicología TESH",
+          psychologistRole: "Psicología Clínica",
+          locationOrLink:
+            row.modalidad === "virtual"
+              ? "Sesión en línea TESH"
+              : "Consultorio 3, Edificio de Bienestar Integral TESH",
+          status: mapEstado(row.estado),
+          createdAt: row.creado_en || row.fecha || new Date().toISOString(),
+          studentName: studentInfo?.iniciales
+            ? `Estudiante ${studentInfo.iniciales}`
+            : "Estudiante",
+          folioTamizaje: studentInfo?.folio,
+          sourceTable: "sesiones",
+        };
+      });
+
+      setSesionesAppointments(mapped);
+    } catch {
+      // mantener sesiones previas si falla la consulta
+    }
+  }, [isRealUser]);
+
   const fetchSolicitudes = useCallback(async () => {
     setIsLoadingSolicitudes(true);
     try {
@@ -183,22 +298,152 @@ export function PsychologistAgenda({
   }, []);
 
   useEffect(() => {
-    fetchSolicitudes();
-  }, [fetchSolicitudes]);
+    void fetchSolicitudes();
+    void fetchSesiones();
+  }, [fetchSolicitudes, fetchSesiones]);
+
+  const syncSessionEstado = async (
+    id: string,
+    nextEstado: "realizada" | "no_asistio" | "cancelada",
+  ): Promise<{ updated: boolean; errorMessage?: string }> => {
+    if (!UUID_REGEX.test(id)) {
+      return { updated: false };
+    }
+    const { data, error } = await supabase
+      .from("sesiones")
+      .update({ estado: nextEstado })
+      .eq("id", id)
+      .select();
+
+    if (error) {
+      return { updated: false, errorMessage: error.message };
+    }
+
+    if (!Array.isArray(data) || data.length === 0) {
+      return { updated: false };
+    }
+
+    return { updated: true };
+  };
+
+  const handleUpdateSessionEstado = async (
+    apt: Appointment,
+    nextEstado: "realizada" | "no_asistio" | "cancelada",
+  ) => {
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
+
+    if (isRealSession && UUID_REGEX.test(apt.id)) {
+      setUpdatingId(apt.id);
+      try {
+        const sesResult = await syncSessionEstado(apt.id, nextEstado);
+        if (sesResult.errorMessage) {
+          toast.error(sesResult.errorMessage);
+          return;
+        }
+
+        if (!sesResult.updated) {
+          if (apt.sourceTable === "sesiones") {
+            toast.error("No se pudo actualizar la sesión (0 filas actualizadas).");
+            return;
+          }
+
+          const solEstado = nextEstado === "realizada" ? "completada" : nextEstado;
+          const { data: solData, error: solError } = await supabase
+            .from("solicitudes_cita")
+            .update({
+              estado: solEstado,
+              updated_at: new Date().toISOString(),
+              ...(nextEstado === "cancelada"
+                ? {
+                    cancelado_por: "psicologo",
+                    motivo_cancelacion: "Cancelada desde agenda clínica",
+                  }
+                : {}),
+            })
+            .eq("id", apt.id)
+            .select();
+
+          if (solError) {
+            toast.error(solError.message);
+            return;
+          }
+          if (!Array.isArray(solData) || solData.length === 0) {
+            toast.error("No se pudo actualizar la cita (0 filas actualizadas).");
+            return;
+          }
+        }
+
+        await Promise.all([fetchSesiones(), fetchSolicitudes()]);
+        onAppointmentsChange?.();
+        const messages: Record<typeof nextEstado, string> = {
+          realizada: "Sesión marcada como asistió (realizada).",
+          no_asistio: "Inasistencia registrada (no asistió).",
+          cancelada: "Cita cancelada.",
+        };
+        toast.success(messages[nextEstado]);
+        return;
+      } finally {
+        setUpdatingId(null);
+      }
+    }
+
+    const updated = getStoredAppointments().map((item) =>
+      item.id === apt.id ? { ...item, status: nextEstado } : item,
+    );
+    saveStoredAppointments(updated);
+    setInternalAppointments(updated);
+    onAppointmentsChange?.();
+    const localMessages: Record<typeof nextEstado, string> = {
+      realizada: "Sesión marcada como asistió (realizada).",
+      no_asistio: "Inasistencia registrada (no asistió).",
+      cancelada: "Cita cancelada.",
+    };
+    toast.success(localMessages[nextEstado]);
+  };
 
   const handleAceptar = async (id: string) => {
     await actualizarEstadoCitaPsicologo(id, "confirmada");
     toast.success("Cita confirmada exitosamente. Se notificó al estudiante.");
     fetchSolicitudes();
+    onAppointmentsChange?.();
     if (selectedCita?.id === id) {
       setSelectedCita((prev) => (prev ? { ...prev, estado: "confirmada" } : null));
     }
   };
 
   const handleCancelar = async (id: string, motivo: string) => {
-    await actualizarEstadoCitaPsicologo(id, "cancelada", motivo);
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
+    let sesUpdated = false;
+    if (isRealSession && UUID_REGEX.test(id)) {
+      const sesResult = await syncSessionEstado(id, "cancelada");
+      if (sesResult.errorMessage) {
+        toast.error(sesResult.errorMessage);
+        return;
+      }
+      sesUpdated = sesResult.updated;
+    }
+    const res = await actualizarEstadoCitaPsicologo(id, "cancelada", motivo);
+    if (isRealSession && UUID_REGEX.test(id)) {
+      if (!res.ok) {
+        toast.error("No se pudo cancelar la cita (error al actualizar).");
+        return;
+      }
+      if (!sesUpdated) {
+        const { data: verified } = await supabase
+          .from("solicitudes_cita")
+          .select("id, estado")
+          .eq("id", id)
+          .eq("estado", "cancelada")
+          .maybeSingle();
+        if (!verified) {
+          toast.error("No se pudo cancelar la cita (0 filas actualizadas).");
+          return;
+        }
+      }
+    }
     toast.info("Cita cancelada.");
-    fetchSolicitudes();
+    await Promise.all([fetchSolicitudes(), fetchSesiones()]);
+    onAppointmentsChange?.();
     if (selectedCita?.id === id) {
       setSelectedCita((prev) =>
         prev ? { ...prev, estado: "cancelada", motivo_cancelacion: motivo } : null,
@@ -207,7 +452,35 @@ export function PsychologistAgenda({
   };
 
   const handleCompletar = async (id: string) => {
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
+    let sesUpdated = false;
+    if (isRealSession && UUID_REGEX.test(id)) {
+      const sesResult = await syncSessionEstado(id, "realizada");
+      if (sesResult.errorMessage) {
+        toast.error(sesResult.errorMessage);
+        return;
+      }
+      sesUpdated = sesResult.updated;
+    }
     const res = await actualizarEstadoCitaPsicologo(id, "completada");
+    if (isRealSession && UUID_REGEX.test(id)) {
+      if (!res.ok) {
+        toast.error("No se pudo marcar la cita como asistió (error al actualizar).");
+        return;
+      }
+      if (!sesUpdated) {
+        const { data: verified } = await supabase
+          .from("solicitudes_cita")
+          .select("id, estado")
+          .eq("id", id)
+          .eq("estado", "completada")
+          .maybeSingle();
+        if (!verified) {
+          toast.error("No se pudo marcar la cita como asistió (0 filas actualizadas).");
+          return;
+        }
+      }
+    }
     if (res.triggerEncuestaAlta) {
       toast.success(
         "Sesión completada. Se activó el trigger PB-021 (Encuesta de Satisfacción por Alta Clínica).",
@@ -215,14 +488,43 @@ export function PsychologistAgenda({
     } else {
       toast.success("Sesión completada y registrada en el expediente clínico.");
     }
-    fetchSolicitudes();
+    await Promise.all([fetchSolicitudes(), fetchSesiones()]);
+    onAppointmentsChange?.();
     if (selectedCita?.id === id) {
       setSelectedCita((prev) => (prev ? { ...prev, estado: "completada" } : null));
     }
   };
 
   const handleNoAsistio = async (id: string) => {
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
+    let sesUpdated = false;
+    if (isRealSession && UUID_REGEX.test(id)) {
+      const sesResult = await syncSessionEstado(id, "no_asistio");
+      if (sesResult.errorMessage) {
+        toast.error(sesResult.errorMessage);
+        return;
+      }
+      sesUpdated = sesResult.updated;
+    }
     const res = await actualizarEstadoCitaPsicologo(id, "no_asistio");
+    if (isRealSession && UUID_REGEX.test(id)) {
+      if (!res.ok) {
+        toast.error("No se pudo registrar la inasistencia (error al actualizar).");
+        return;
+      }
+      if (!sesUpdated) {
+        const { data: verified } = await supabase
+          .from("solicitudes_cita")
+          .select("id, estado")
+          .eq("id", id)
+          .eq("estado", "no_asistio")
+          .maybeSingle();
+        if (!verified) {
+          toast.error("No se pudo registrar la inasistencia (0 filas actualizadas).");
+          return;
+        }
+      }
+    }
     if (res.triggerEncuestaAbandono) {
       setTriggerAbandono(true);
       toast.warning(
@@ -231,7 +533,8 @@ export function PsychologistAgenda({
     } else {
       toast.info("Inasistencia registrada.");
     }
-    fetchSolicitudes();
+    await Promise.all([fetchSolicitudes(), fetchSesiones()]);
+    onAppointmentsChange?.();
     if (selectedCita?.id === id) {
       setSelectedCita((prev) => (prev ? { ...prev, estado: "no_asistio" } : null));
     }
@@ -305,9 +608,10 @@ export function PsychologistAgenda({
             solicitudes={solicitudes}
             onSelectCita={(cita) => setSelectedCita(cita)}
             onAceptarCita={handleAceptar}
+            onAsistioCita={handleCompletar}
+            onNoAsistioCita={handleNoAsistio}
             onCancelarCita={(id) => {
-              const cita = solicitudes.find((s) => s.id === id);
-              if (cita) setSelectedCita(cita);
+              void handleCancelar(id, "Cancelada desde agenda clínica");
             }}
             isLoading={isLoadingSolicitudes}
           />
@@ -361,8 +665,8 @@ export function PsychologistAgenda({
             ) : (
               filteredAppointments.map((apt) => {
                 const statusStyle = statusStyles[apt.status] || statusStyles.pendiente;
-                const isUpcoming = apt.status === "confirmada" || apt.status === "pendiente";
                 const isCancelled = apt.status === "cancelada";
+                const isUpdating = updatingId === apt.id;
 
                 return (
                   <div
@@ -432,27 +736,37 @@ export function PsychologistAgenda({
                       </div>
                     </div>
 
-                    {isUpcoming && (
-                      <div className="flex items-center gap-2 self-end md:self-center shrink-0">
-                        <Button
-                          size="sm"
-                          onClick={() => setCompletingApt(apt)}
-                          className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 gap-1.5 font-semibold shadow-xs"
-                        >
-                          <CheckCircle2 className="size-3.5" />
-                          <span>Marcar completada</span>
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setCancellingApt(apt)}
-                          className="rounded-xl border-rose-300 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs h-8 gap-1.5 font-medium"
-                        >
-                          <XCircle className="size-3.5" />
-                          <span>Cancelar</span>
-                        </Button>
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2 self-end md:self-center shrink-0">
+                      <Button
+                        size="sm"
+                        disabled={isUpdating || apt.status === "realizada"}
+                        onClick={() => void handleUpdateSessionEstado(apt, "realizada")}
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 gap-1.5 font-semibold shadow-xs"
+                      >
+                        <CheckCircle2 className="size-3.5" />
+                        <span>Asistió</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={isUpdating || apt.status === "no_asistio"}
+                        onClick={() => void handleUpdateSessionEstado(apt, "no_asistio")}
+                        className="rounded-xl border-purple-300 text-purple-700 hover:bg-purple-50 dark:border-purple-900/50 dark:text-purple-300 dark:hover:bg-purple-950/30 text-xs h-8 gap-1.5 font-medium"
+                      >
+                        <UserX className="size-3.5" />
+                        <span>No asistió</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={isUpdating || apt.status === "cancelada"}
+                        onClick={() => void handleUpdateSessionEstado(apt, "cancelada")}
+                        className="rounded-xl border-rose-300 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs h-8 gap-1.5 font-medium"
+                      >
+                        <XCircle className="size-3.5" />
+                        <span>Cancelar</span>
+                      </Button>
+                    </div>
                   </div>
                 );
               })

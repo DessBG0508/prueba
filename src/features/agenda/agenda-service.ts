@@ -321,6 +321,25 @@ export async function crearSolicitudCita(
           error: error.message || "No se pudo registrar la solicitud de cita en Supabase.",
         };
       }
+
+      const hhmm = horaNormalizada || "09:00";
+      const parsedFechaHora = new Date(`${nuevaCita.fecha_cita}T${hhmm}:00`);
+      const fechaSesion = Number.isNaN(parsedFechaHora.getTime())
+        ? `${nuevaCita.fecha_cita}T${hhmm}:00`
+        : parsedFechaHora.toISOString();
+
+      const { error: sesionError } = await supabase.from("sesiones").insert({
+        estudiante_id: realUid,
+        ...(sanitizedPsychId ? { psicologo_id: sanitizedPsychId } : {}),
+        fecha: fechaSesion,
+        estado: "pendiente",
+        modalidad: "presencial",
+      });
+
+      if (sesionError) {
+        console.error("Error al crear fila en sesiones:", sesionError.message);
+      }
+
       if (data) {
         return { ok: true, cita: data as SolicitudCita };
       }

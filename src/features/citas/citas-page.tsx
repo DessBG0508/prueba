@@ -19,8 +19,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useAuth } from "@/lib/auth-context";
-import { isDemoUserId } from "@/lib/supabase";
-import { getStoredUserFolio, clearLegacyUnscopedScreeningData } from "@/lib/screening-storage";
+import { supabase, isDemoUserId, UUID_REGEX } from "@/lib/supabase";
+import {
+  getStoredUserFolio,
+  setStoredUserFolio,
+  clearLegacyUnscopedScreeningData,
+} from "@/lib/screening-storage";
 import { CalendarioCitas } from "@/features/agenda/CalendarioCitas";
 import { FormularioSolicitud } from "@/features/agenda/FormularioSolicitud";
 import { EstadoCita } from "@/features/agenda/EstadoCita";
@@ -149,9 +153,108 @@ export function CitasPage() {
   const [isSubmittingPb, setIsSubmittingPb] = useState<boolean>(false);
   const [isCancelingPb, setIsCancelingPb] = useState<boolean>(false);
   const [pendingCanalizaciones, setPendingCanalizaciones] = useState<CanalizacionRecord[]>([]);
+  const [blockedByInasistenciaMsg, setBlockedByInasistenciaMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const urlFolio = params.get("folio")?.trim().toUpperCase() || "";
+    const urlReagendar = params.get("reagendar") === "1";
+
+    const stored = getStoredUserFolio(user?.id, user?.email);
+    const resolvedFolio = urlFolio || stored || "";
+    if (resolvedFolio) {
+      setSavedFolio(resolvedFolio);
+      setFolioTamizaje(resolvedFolio);
+      if (urlFolio && user?.id) {
+        setStoredUserFolio(user.id, urlFolio, user?.email);
+      }
+    }
+
+    if (urlReagendar) {
+      setActiveTab("pb009_solicitud");
+      setPbEtapa("calendario");
+    }
+  }, [user?.id, user?.email]);
+
+  const checkCitasBloqueadasPorInasistencia = useCallback(
+    async (silent = false): Promise<boolean> => {
+      if (!isRealUser || !user?.id || !UUID_REGEX.test(user.id)) {
+        return false;
+      }
+
+      let authUid = user.id;
+      try {
+        const { data: authData } = await supabase.auth.getUser();
+        if (authData?.user?.id && UUID_REGEX.test(authData.user.id)) {
+          authUid = authData.user.id;
+        }
+      } catch {
+        // usar user.id del contexto
+      }
+
+      let hasClinicalBlock = false;
+      try {
+        const q1 = await supabase
+          .from("pacientes")
+          .select("bloqueado")
+          .eq("user_id", authUid)
+          .order("fecha_registro", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (!q1.error) {
+          hasClinicalBlock = q1.data?.bloqueado === true;
+        } else {
+          const q2 = await supabase
+            .from("pacientes")
+            .select("bloqueado")
+            .eq("user_id", authUid)
+            .order("id", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (!q2.error) {
+            hasClinicalBlock = q2.data?.bloqueado === true;
+          }
+        }
+      } catch {
+        // continuar con validación
+      }
+
+      if (!hasClinicalBlock) {
+        try {
+          const { data: rpcBlocked, error } = await supabase.rpc(
+            "citas_bloqueadas_por_inasistencia",
+            { p_uid: authUid },
+          );
+          if (!error && rpcBlocked === true) {
+            const msg = "Tienes citas bloqueadas por inasistencias, contacta a tu tutor";
+            setBlockedByInasistenciaMsg(msg);
+            if (!silent) {
+              toast.error(msg);
+            }
+            return true;
+          }
+        } catch {
+          // continuar si falla RPC
+        }
+      }
+
+      setBlockedByInasistenciaMsg(null);
+      return false;
+    },
+    [isRealUser, user?.id],
+  );
+
+  useEffect(() => {
+    void checkCitasBloqueadasPorInasistencia(true);
+  }, [checkCitasBloqueadasPorInasistencia]);
 
   const cargarCitasPb = useCallback(async () => {
     if (!user) return;
+    const params =
+      typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const isReagendar = params?.get("reagendar") === "1";
     const storedFolio = getStoredUserFolio(user.id, user.email);
     const solicitudes = await getSolicitudesEstudiante(
       user.id,
@@ -163,6 +266,9 @@ export function CitasPage() {
       setPbEtapa("estado");
     } else if (solicitudes.length > 0) {
       setPbCitaActiva(solicitudes[0]);
+      if (isReagendar) {
+        setPbEtapa("calendario");
+      }
     } else if (isRealUser) {
       setPbCitaActiva(null);
       setPbEtapa("calendario");
@@ -209,7 +315,9 @@ export function CitasPage() {
     };
   }, [user?.id]);
 
-  const handleSelectSlotPb = (fecha: string, hora: string) => {
+  const handleSelectSlotPb = async (fecha: string, hora: string) => {
+    const blocked = await checkCitasBloqueadasPorInasistencia(false);
+    if (blocked) return;
     setPbFecha(fecha);
     setPbHora(hora);
     setPbEtapa("solicitud");
@@ -217,6 +325,8 @@ export function CitasPage() {
 
   const handleSubmitSolicitudPb = async (motivo: string) => {
     if (!pbFecha || !pbHora) return;
+    const blocked = await checkCitasBloqueadasPorInasistencia(false);
+    if (blocked) return;
     setIsSubmittingPb(true);
     try {
       const activeFolio =
@@ -278,7 +388,10 @@ export function CitasPage() {
     (a) => a.status === "realizada" || a.status === "cancelada",
   );
 
-  const handleOpenNewAppointment = () => {
+  const handleOpenNewAppointment = async () => {
+    const blocked = await checkCitasBloqueadasPorInasistencia(false);
+    if (blocked) return;
+
     setEditingAppointment(null);
     setSelectedDate("2026-09-28");
     setSelectedSlot("11:00 - 11:50");
@@ -291,7 +404,10 @@ export function CitasPage() {
     // Detectar si el alumno actual generó un folio recientemente en el chat de Eli
     try {
       clearLegacyUnscopedScreeningData();
-      const stored = getStoredUserFolio(user?.id, user?.email);
+      const params =
+        typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+      const urlFolio = params?.get("folio")?.trim().toUpperCase() || "";
+      const stored = urlFolio || getStoredUserFolio(user?.id, user?.email);
       if (stored) {
         setSavedFolio(stored);
         setFolioTamizaje(stored);
@@ -307,7 +423,10 @@ export function CitasPage() {
     setIsFormOpen(true);
   };
 
-  const handleOpenReschedule = (apt: Appointment) => {
+  const handleOpenReschedule = async (apt: Appointment) => {
+    const blocked = await checkCitasBloqueadasPorInasistencia(false);
+    if (blocked) return;
+
     setEditingAppointment(apt);
     setSelectedDate(apt.date);
     setSelectedSlot(apt.timeSlot);
@@ -319,6 +438,9 @@ export function CitasPage() {
   };
 
   const handleConfirmForm = async () => {
+    const blocked = await checkCitasBloqueadasPorInasistencia(false);
+    if (blocked) return;
+
     // Validación estricta en cliente de fecha, horario y modalidad
     if (!selectedDate || !/^\d{4}-\d{2}-\d{2}$/.test(selectedDate)) {
       toast.error("Por favor selecciona una fecha válida para tu cita.");
@@ -468,13 +590,31 @@ export function CitasPage() {
 
           <Button
             type="button"
-            onClick={handleOpenNewAppointment}
+            onClick={() => void handleOpenNewAppointment()}
             className="h-11 gap-2 rounded-2xl bg-[#6857E4] px-5 text-sm font-semibold text-white shadow-soft transition-all hover:bg-[#5746d8] hover:scale-[1.02] active:scale-[0.98]"
           >
             <appointmentIcons.calendarPlus className="size-4" />
             <span>Nueva cita</span>
           </Button>
         </section>
+
+        {blockedByInasistenciaMsg && (
+          <section
+            role="alert"
+            aria-label="Bloqueo de citas por inasistencias"
+            className="rounded-2xl border-2 border-rose-500/70 bg-rose-50/90 dark:bg-rose-950/30 p-4 sm:p-5 shadow-soft flex items-start gap-3 text-rose-900 dark:text-rose-200"
+          >
+            <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-rose-600 text-white">
+              <AlertTriangle className="size-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                Agenda bloqueada
+              </p>
+              <p className="text-sm font-semibold leading-relaxed">{blockedByInasistenciaMsg}</p>
+            </div>
+          </section>
+        )}
 
         {pendingCanalizaciones.length > 0 && (
           <section
@@ -708,7 +848,7 @@ export function CitasPage() {
 
                   <Button
                     type="button"
-                    onClick={handleOpenNewAppointment}
+                    onClick={() => void handleOpenNewAppointment()}
                     className="mt-6 h-11 gap-2 rounded-2xl bg-[#6857E4] px-6 text-sm font-semibold text-white shadow-soft transition-transform hover:scale-105 active:scale-95"
                   >
                     <appointmentIcons.calendarPlus className="size-4" />

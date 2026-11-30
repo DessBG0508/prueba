@@ -3,6 +3,10 @@ import { CitasPage } from "@/features/citas/citas-page";
 import { BRAND } from "@/lib/branding";
 
 export const Route = createFileRoute("/citas")({
+  validateSearch: (search: Record<string, unknown>): { folio?: string; reagendar?: string } => ({
+    folio: typeof search.folio === "string" ? search.folio : undefined,
+    reagendar: typeof search.reagendar === "string" ? search.reagendar : undefined,
+  }),
   head: () => ({
     meta: [
       { title: `Mis Citas — ${BRAND.fullName}` },
