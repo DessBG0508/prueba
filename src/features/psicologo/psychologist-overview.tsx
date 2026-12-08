@@ -1,5 +1,7 @@
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "motion/react";
+import { format, subDays } from "date-fns";
+import { es } from "date-fns/locale";
 import {
   ShieldAlert,
   Calendar,
@@ -9,7 +11,6 @@ import {
   ArrowRight,
   Info,
   Clock,
-  Sparkles,
   PhoneCall,
   CalendarPlus,
   FolderOpen,
@@ -17,11 +18,12 @@ import {
   TrendingUp,
   GraduationCap,
   PieChart as PieChartIcon,
-  AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import type { CaseSummary, Appointment, RiskLevel } from "@/lib/types";
+import { useAuth } from "@/lib/auth-context";
+import { isDemoUserId, supabase } from "@/lib/supabase";
+import type { CaseSummary, Appointment } from "@/lib/types";
 
 interface PsychologistOverviewProps {
   cases: CaseSummary[];
@@ -32,8 +34,18 @@ interface PsychologistOverviewProps {
   onContactCase: (caseItem: CaseSummary) => void;
 }
 
-// 7 Carreras oficiales del TESH Huixquilucan
-const TESH_CAREERS_STATS = [
+const OFFICIAL_TESH_CAREERS = [
+  "Ing. en Sistemas Computacionales",
+  "Ing. Industrial",
+  "Ing. Mecatrónica",
+  "Ing. Civil",
+  "Lic. en Administración",
+  "Lic. en Biología",
+  "Lic. en Gastronomía",
+];
+
+// Datos ilustrativos exclusivamente para cuentas demo
+const DEMO_CAREERS_STATS = [
   { name: "Ing. en Sistemas Computacionales", count: 34, percentage: 24 },
   { name: "Ing. Industrial", count: 26, percentage: 18 },
   { name: "Ing. Mecatrónica", count: 22, percentage: 15 },
@@ -43,8 +55,7 @@ const TESH_CAREERS_STATS = [
   { name: "Lic. en Gastronomía", count: 11, percentage: 8 },
 ];
 
-// Tendencia de 7 días (bienestar promedio y check-ins)
-const SEVEN_DAYS_TREND = [
+const DEMO_SEVEN_DAYS_TREND = [
   { day: "Lun", date: "4 oct", avgScore: 3.4, totalCheckIns: 18 },
   { day: "Mar", date: "5 oct", avgScore: 3.6, totalCheckIns: 24 },
   { day: "Mié", date: "6 oct", avgScore: 3.1, totalCheckIns: 21 },
@@ -54,6 +65,17 @@ const SEVEN_DAYS_TREND = [
   { day: "Dom", date: "10 oct", avgScore: 3.9, totalCheckIns: 14 },
 ];
 
+function normalizeCareerMatch(value?: string): string {
+  return (value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\bingenieria\b/g, "ing")
+    .replace(/\blicenciatura\b/g, "lic")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
 export function PsychologistOverview({
   cases,
   appointments,
@@ -62,7 +84,85 @@ export function PsychologistOverview({
   onScheduleCase,
   onContactCase,
 }: PsychologistOverviewProps) {
+  const { user } = useAuth();
+  const isRealUser = Boolean(user?.id && !isDemoUserId(user.id));
+
   const [hoveredTrendIndex, setHoveredTrendIndex] = useState<number | null>(null);
+  const [realTrendData, setRealTrendData] = useState<
+    Array<{ day: string; date: string; avgScore: number; totalCheckIns: number }>
+  >(() => {
+    const today = new Date();
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = subDays(today, 6 - i);
+      return {
+        day: format(d, "EEE", { locale: es }).replace(".", ""),
+        date: format(d, "d MMM", { locale: es }),
+        avgScore: 0,
+        totalCheckIns: 0,
+      };
+    });
+  });
+
+  useEffect(() => {
+    if (!isRealUser) return;
+    let isMounted = true;
+
+    async function loadCheckInsTrend() {
+      const today = new Date();
+      const startDate = subDays(today, 6);
+      startDate.setHours(0, 0, 0, 0);
+
+      const buckets = Array.from({ length: 7 }, (_, i) => {
+        const d = subDays(today, 6 - i);
+        return {
+          isoDay: format(d, "yyyy-MM-dd"),
+          day: format(d, "EEE", { locale: es }).replace(".", ""),
+          date: format(d, "d MMM", { locale: es }),
+          sum: 0,
+          count: 0,
+        };
+      });
+
+      try {
+        const { data, error } = await supabase.from("checkins").select("*").limit(500);
+
+        if (!error && Array.isArray(data)) {
+          const minTime = startDate.getTime();
+          data.forEach((row: Record<string, unknown>) => {
+            const rawDate = String(row.creado_en || row.created_at || "");
+            if (!rawDate) return;
+            const parsedTime = new Date(rawDate).getTime();
+            if (isNaN(parsedTime) || parsedTime < minTime) return;
+            const dayKey = rawDate.slice(0, 10);
+            const bucket = buckets.find((b) => b.isoDay === dayKey);
+            const score = Number(row.escala ?? row.academic_load);
+            if (bucket && Number.isFinite(score) && score > 0) {
+              bucket.sum += score;
+              bucket.count += 1;
+            }
+          });
+        }
+      } catch {
+        // Silencioso: si no hay registros o permisos, muestra 0
+      }
+
+      if (isMounted) {
+        setRealTrendData(
+          buckets.map((b) => ({
+            day: b.day.charAt(0).toUpperCase() + b.day.slice(1),
+            date: b.date,
+            avgScore: b.count > 0 ? Number((b.sum / b.count).toFixed(1)) : 0,
+            totalCheckIns: b.count,
+          })),
+        );
+      }
+    }
+
+    loadCheckInsTrend();
+    return () => {
+      isMounted = false;
+    };
+  }, [isRealUser]);
 
   // Cálculos de KPIs
   const redCount = useMemo(() => cases.filter((c) => c.riskLevel === "rojo").length, [cases]);
@@ -83,13 +183,18 @@ export function PsychologistOverview({
     [cases],
   );
 
-  // Citas hoy (citas con fecha de hoy o pendientes inmediatas)
+  // Citas hoy
   const todayStr = useMemo(() => new Date().toISOString().slice(0, 10), []);
   const todayAppointments = useMemo(
-    () => appointments.filter((a) => a.date === todayStr || a.status === "confirmada").slice(0, 3),
+    () =>
+      appointments.filter(
+        (a) => a.date === todayStr && a.status !== "cancelada" && a.status !== "no_asistio",
+      ),
     [appointments, todayStr],
   );
-  const todayAppointmentsCount = todayAppointments.length || 3;
+  const todayAppointmentsCount = isRealUser
+    ? todayAppointments.length
+    : appointments.filter((a) => a.date === todayStr || a.status === "confirmada").length || 3;
 
   const totalUpcomingAppointments = useMemo(
     () => appointments.filter((a) => a.status === "confirmada" || a.status === "pendiente").length,
@@ -104,11 +209,14 @@ export function PsychologistOverview({
     return priorityCases.slice(0, 4);
   }, [cases]);
 
-  // Donut chart math
-  const totalEvaluations = cases.length || 48;
-  const redPct = Math.round((redCount / (totalEvaluations || 1)) * 100) || 15;
-  const yellowPct = Math.round((yellowCount / (totalEvaluations || 1)) * 100) || 27;
-  const greenPct = 100 - redPct - yellowPct || 58;
+  // Donut chart math (datos reales en cuentas reales; ilustrativos solo en demo sin datos)
+  const totalEvaluations = isRealUser ? cases.length : cases.length || 48;
+  const redPct =
+    totalEvaluations > 0 ? Math.round((redCount / totalEvaluations) * 100) : isRealUser ? 0 : 15;
+  const yellowPct =
+    totalEvaluations > 0 ? Math.round((yellowCount / totalEvaluations) * 100) : isRealUser ? 0 : 27;
+  const greenPct =
+    totalEvaluations > 0 ? Math.max(0, 100 - redPct - yellowPct) : isRealUser ? 0 : 58;
 
   // Donut SVG circumference calculation (r = 40, circ = 251.32)
   const radius = 40;
@@ -120,6 +228,73 @@ export function PsychologistOverview({
   const greenOffset = 0;
   const yellowOffset = -greenStroke;
   const redOffset = -(greenStroke + yellowStroke);
+
+  // Tendencia de 7 días (real o demo)
+  const trendData = isRealUser ? realTrendData : DEMO_SEVEN_DAYS_TREND;
+  const trendOverallAvg = useMemo(() => {
+    const withData = trendData.filter((d) => d.totalCheckIns > 0);
+    if (withData.length === 0) return null;
+    const totalCheckIns = withData.reduce((acc, d) => acc + d.totalCheckIns, 0);
+    const weightedSum = withData.reduce((acc, d) => acc + d.avgScore * d.totalCheckIns, 0);
+    return Number((weightedSum / (totalCheckIns || 1)).toFixed(1));
+  }, [trendData]);
+
+  const trendPoints = useMemo(() => {
+    const xs = [50, 150, 250, 350, 450, 550, 650];
+    return trendData.map((item, idx) => {
+      const score = item.totalCheckIns > 0 ? Math.min(5, Math.max(1, item.avgScore)) : 3;
+      const cy = item.totalCheckIns > 0 ? Math.round(140 - ((score - 1) / 4) * 120) : 136;
+      return {
+        cx: xs[idx] ?? 50 + idx * 100,
+        cy,
+        val: item.avgScore,
+        day: item.day,
+        totalCheckIns: item.totalCheckIns,
+      };
+    });
+  }, [trendData]);
+
+  const trendLinePath = useMemo(() => {
+    if (trendPoints.length === 0) return "";
+    return trendPoints
+      .map((pt, idx) => {
+        if (idx === 0) return `M ${pt.cx} ${pt.cy}`;
+        const prev = trendPoints[idx - 1];
+        const midX = Math.round((prev.cx + pt.cx) / 2);
+        return `C ${midX} ${prev.cy}, ${midX} ${pt.cy}, ${pt.cx} ${pt.cy}`;
+      })
+      .join(" ");
+  }, [trendPoints]);
+
+  const trendAreaPath = useMemo(() => {
+    if (!trendLinePath || trendPoints.length === 0) return "";
+    const first = trendPoints[0];
+    const last = trendPoints[trendPoints.length - 1];
+    return `${trendLinePath} L ${last.cx} 150 L ${first.cx} 150 Z`;
+  }, [trendLinePath, trendPoints]);
+
+  // Estadísticas por carrera (calculadas desde casos reales cuando es sesión real)
+  const careerStats = useMemo(() => {
+    if (!isRealUser) return DEMO_CAREERS_STATS;
+
+    const counts = new Map<string, number>();
+    OFFICIAL_TESH_CAREERS.forEach((name) => counts.set(name, 0));
+
+    cases.forEach((c) => {
+      const norm = normalizeCareerMatch(c.career);
+      if (!norm) return;
+      const officialMatch = OFFICIAL_TESH_CAREERS.find((o) => normalizeCareerMatch(o) === norm);
+      const label = officialMatch || c.career || "Otra";
+      counts.set(label, (counts.get(label) || 0) + 1);
+    });
+
+    const total = cases.length;
+    return Array.from(counts.entries()).map(([name, count]) => ({
+      name,
+      count,
+      percentage: total > 0 ? Math.round((count / total) * 100) : 0,
+    }));
+  }, [isRealUser, cases]);
 
   return (
     <div className="space-y-6 pb-12">
@@ -220,7 +395,9 @@ export function PsychologistOverview({
               <span className="text-xs font-medium text-muted-foreground">sesiones</span>
             </div>
             <p className="text-[11px] text-muted-foreground mt-1">
-              En cubículo 3 (modalidad presencial)
+              {isRealUser
+                ? "Programadas para el día de hoy"
+                : "En cubículo 3 (modalidad presencial)"}
             </p>
           </div>
           <Button
@@ -482,7 +659,7 @@ export function PsychologistOverview({
                 variant="outline"
                 className="border-[#12BDB6]/30 bg-[#12BDB6]/10 text-[#12BDB6] text-[11px] font-bold"
               >
-                Promedio 3.4 / 5.0
+                {trendOverallAvg !== null ? `Promedio ${trendOverallAvg} / 5.0` : "Sin registros"}
               </Badge>
             </div>
 
@@ -505,52 +682,35 @@ export function PsychologistOverview({
                   </linearGradient>
                 </defs>
 
-                {/*
-                  Puntos normalizados para 7 días:
-                  X: 50, 150, 250, 350, 450, 550, 650
-                  Valores (1 a 5): Y mapeado de 140 (1.0) a 20 (5.0)
-                  Lun (3.4) -> 68
-                  Mar (3.6) -> 62
-                  Mié (3.1) -> 77
-                  Jue (2.9) -> 83
-                  Vie (3.5) -> 65
-                  Sáb (3.8) -> 56
-                  Dom (3.9) -> 53
-                */}
-
                 {/* Área bajo la curva con gradiente */}
-                <motion.path
-                  d="M 50 68 C 100 62, 110 62, 150 62 C 200 62, 210 77, 250 77 C 290 77, 310 83, 350 83 C 390 83, 410 65, 450 65 C 490 65, 510 56, 550 56 C 590 56, 610 53, 650 53 L 650 150 L 50 150 Z"
-                  fill="url(#area-gradient)"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ duration: 0.6 }}
-                />
+                {trendAreaPath && (
+                  <motion.path
+                    d={trendAreaPath}
+                    fill="url(#area-gradient)"
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    transition={{ duration: 0.6 }}
+                  />
+                )}
 
                 {/* Línea principal Bezier */}
-                <motion.path
-                  d="M 50 68 C 100 62, 110 62, 150 62 C 200 62, 210 77, 250 77 C 290 77, 310 83, 350 83 C 390 83, 410 65, 450 65 C 490 65, 510 56, 550 56 C 590 56, 610 53, 650 53"
-                  fill="transparent"
-                  stroke="#12BDB6"
-                  strokeWidth="3.5"
-                  strokeLinecap="round"
-                  initial={{ pathLength: 0 }}
-                  animate={{ pathLength: 1 }}
-                  transition={{ duration: 0.9, ease: "easeOut" }}
-                />
+                {trendLinePath && (
+                  <motion.path
+                    d={trendLinePath}
+                    fill="transparent"
+                    stroke="#12BDB6"
+                    strokeWidth="3.5"
+                    strokeLinecap="round"
+                    initial={{ pathLength: 0 }}
+                    animate={{ pathLength: 1 }}
+                    transition={{ duration: 0.9, ease: "easeOut" }}
+                  />
+                )}
 
                 {/* Puntos interactivos en la línea */}
-                {[
-                  { cx: 50, cy: 68, val: 3.4, day: "Lun" },
-                  { cx: 150, cy: 62, val: 3.6, day: "Mar" },
-                  { cx: 250, cy: 77, val: 3.1, day: "Mié" },
-                  { cx: 350, cy: 83, val: 2.9, day: "Jue" },
-                  { cx: 450, cy: 65, val: 3.5, day: "Vie" },
-                  { cx: 550, cy: 56, val: 3.8, day: "Sáb" },
-                  { cx: 650, cy: 53, val: 3.9, day: "Dom" },
-                ].map((pt, i) => (
+                {trendPoints.map((pt, i) => (
                   <g
-                    key={pt.day}
+                    key={`${pt.day}-${i}`}
                     className="cursor-pointer"
                     onMouseEnter={() => setHoveredTrendIndex(i)}
                     onMouseLeave={() => setHoveredTrendIndex(null)}
@@ -571,25 +731,24 @@ export function PsychologistOverview({
               </svg>
 
               {/* Tooltip de valor en hover */}
-              {hoveredTrendIndex !== null && (
+              {hoveredTrendIndex !== null && trendData[hoveredTrendIndex] && (
                 <div
                   className="absolute pointer-events-none -top-2 bg-[#1B198F] text-white px-2.5 py-1 rounded-lg text-xs font-bold shadow-md -translate-x-1/2"
                   style={{
                     left: `${(hoveredTrendIndex / 6) * 85 + 7.5}%`,
                   }}
                 >
-                  {SEVEN_DAYS_TREND[hoveredTrendIndex].day}:{" "}
-                  {SEVEN_DAYS_TREND[hoveredTrendIndex].avgScore} / 5.0 (
-                  {SEVEN_DAYS_TREND[hoveredTrendIndex].totalCheckIns} respuestas)
+                  {trendData[hoveredTrendIndex].day}: {trendData[hoveredTrendIndex].avgScore} / 5.0
+                  ({trendData[hoveredTrendIndex].totalCheckIns} respuestas)
                 </div>
               )}
             </div>
 
             {/* Eje X con etiquetas de días de la semana */}
             <div className="flex justify-between items-center text-xs font-semibold text-muted-foreground px-4 pt-1">
-              {SEVEN_DAYS_TREND.map((item, idx) => (
+              {trendData.map((item, idx) => (
                 <div
-                  key={item.day}
+                  key={`${item.day}-${item.date}`}
                   className={`text-center transition-colors ${
                     hoveredTrendIndex === idx ? "text-[#12BDB6] font-bold" : ""
                   }`}
@@ -603,7 +762,9 @@ export function PsychologistOverview({
 
           <div className="mt-4 pt-3 border-t border-border/60 flex items-center justify-between text-[11px] text-muted-foreground">
             <span>Escala subjetiva de bienestar: 1 (Muy mal) a 5 (Muy bien)</span>
-            <span className="font-semibold text-teal">Tendencia estable</span>
+            <span className="font-semibold text-teal">
+              {trendOverallAvg !== null ? "Seguimiento semanal activo" : "Esperando registros"}
+            </span>
           </div>
         </motion.div>
       </div>
@@ -635,7 +796,7 @@ export function PsychologistOverview({
             </div>
 
             <div className="mt-5 space-y-3">
-              {TESH_CAREERS_STATS.map((career, idx) => (
+              {careerStats.map((career, idx) => (
                 <div key={career.name} className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-foreground truncate max-w-[240px] sm:max-w-[320px]">
@@ -650,7 +811,9 @@ export function PsychologistOverview({
                     <motion.div
                       className="h-full bg-gradient-to-r from-[#6857E4] to-[#12BDB6] rounded-full"
                       initial={{ width: 0 }}
-                      animate={{ width: `${career.percentage * 3.5}%` }}
+                      animate={{
+                        width: `${Math.min(100, career.percentage * (isRealUser ? 1 : 3.5))}%`,
+                      }}
                       transition={{ duration: 0.6, delay: 0.1 + idx * 0.04 }}
                     />
                   </div>

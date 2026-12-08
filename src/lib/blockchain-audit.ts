@@ -215,11 +215,8 @@ export async function fetchUltimosBloques(limite = 20): Promise<{
         ultimoHash: ultimoBloque.hash_actual,
       };
     }
-  } catch (err) {
-    console.warn(
-      "Aviso al consultar bloques en Supabase, utilizando registro de auditoría local:",
-      err,
-    );
+  } catch {
+    // Fallback seguro inicial sembrado
   }
 
   // Fallback seguro inicial sembrado

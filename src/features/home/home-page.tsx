@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { motion, useReducedMotion } from "motion/react";
+import { format } from "date-fns";
+import { es } from "date-fns/locale";
 import {
   AlertTriangle,
   BatteryMedium,
@@ -204,7 +206,9 @@ export function HomePage() {
         )}
 
         <section className="mb-7 max-w-2xl animate-fade-in sm:mb-9">
-          <p className="mb-1 text-sm font-semibold text-accent">Sábado, 19 de septiembre</p>
+          <p className="mb-1 text-sm font-semibold text-accent capitalize">
+            {format(new Date(), "EEEE, d 'de' MMMM", { locale: es })}
+          </p>
           <h1 className="font-display text-4xl leading-tight text-primary sm:text-5xl">
             Hola, {nombre}
           </h1>

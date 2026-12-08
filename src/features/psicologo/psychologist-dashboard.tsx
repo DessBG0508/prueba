@@ -171,104 +171,105 @@ export function PsychologistDashboard() {
   const [crisisDialogCase, setCrisisDialogCase] = useState<CaseSummary | null>(null);
 
   const refreshCases = useCallback(async () => {
+    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
     try {
-      // 1. Traer pacientes reales de la BD
-      let { data: dbPatients, error } = await supabase
-        .from("pacientes")
-        .select("*")
-        .order("fecha_registro", { ascending: false });
+      // 1. Traer pacientes reales de la BD sin asumir nombre de columna de fecha
+      const { data: rawPatients, error } = await supabase.from("pacientes").select("*");
+      const dbPatients = Array.isArray(rawPatients)
+        ? [...rawPatients].sort((a, b) => {
+            const ta = new Date(String(a.fecha_registro || a.created_at || a.fecha || 0)).getTime();
+            const tb = new Date(String(b.fecha_registro || b.created_at || b.fecha || 0)).getTime();
+            return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+          })
+        : null;
 
-      if (error && error.message.includes("does not exist")) {
-        const fallback = await supabase
-          .from("pacientes")
-          .select("*")
-          .order("id", { ascending: false });
-        dbPatients = fallback.data;
-        error = fallback.error;
-      }
+      if (!error && Array.isArray(dbPatients)) {
+        if (dbPatients.length === 0) {
+          if (isRealSession) {
+            setCases([]);
+            return;
+          }
+        } else {
+          // 2. Traer respuestas_tamizaje para obtener niveles y puntajes REALES
+          const pacienteIds = dbPatients.map((p) => p.id);
+          const { data: respuestas } = await supabase
+            .from("respuestas_tamizaje")
+            .select("paciente_id, instrumento, total, nivel, item9")
+            .in("paciente_id", pacienteIds);
 
-      console.log("=== PSICÓLOGO DASHBOARD ===");
-      console.log("pacientes de BD:", dbPatients?.length ?? 0, "| error:", error?.message);
+          // 3. Traer alertas para contar cuántas tiene cada paciente
+          const { data: alertasData } = await supabase
+            .from("alertas")
+            .select("paciente_id, tipo")
+            .in("paciente_id", pacienteIds);
 
-      if (!error && Array.isArray(dbPatients) && dbPatients.length > 0) {
-        // 2. Traer respuestas_tamizaje para obtener niveles y puntajes REALES
-        const pacienteIds = dbPatients.map((p) => p.id);
-        const { data: respuestas } = await supabase
-          .from("respuestas_tamizaje")
-          .select("paciente_id, instrumento, total, nivel, item9")
-          .in("paciente_id", pacienteIds);
+          const dbCases: CaseSummary[] = dbPatients.map((p) => {
+            const respPaciente = (respuestas || []).filter((r) => r.paciente_id === p.id);
+            const phq9Row = respPaciente.find((r) => r.instrumento === "PHQ9");
+            const gad7Row = respPaciente.find((r) => r.instrumento === "GAD7");
 
-        // 3. Traer alertas para contar cuántas tiene cada paciente
-        const { data: alertasData } = await supabase
-          .from("alertas")
-          .select("paciente_id, tipo")
-          .in("paciente_id", pacienteIds);
+            const rango: Record<string, number> = { verde: 0, amarillo: 1, rojo: 2 };
+            const niveles = [phq9Row?.nivel, gad7Row?.nivel].filter(Boolean) as string[];
+            const nivelReal =
+              niveles.length > 0
+                ? niveles.reduce(
+                    (max, n) => ((rango[n] ?? 0) >= (rango[max] ?? 0) ? n : max),
+                    niveles[0],
+                  )
+                : p.bloqueado
+                  ? "amarillo"
+                  : "verde";
 
-        console.log("respuestas:", respuestas?.length ?? 0, "| alertas:", alertasData?.length ?? 0);
+            const alertasPaciente = (alertasData || []).filter((a) => a.paciente_id === p.id);
+            const rawDate = p.fecha_registro || p.created_at || p.fecha;
+            const dateStr = rawDate
+              ? new Date(String(rawDate)).toLocaleDateString("es-MX", {
+                  day: "numeric",
+                  month: "short",
+                  year: "numeric",
+                })
+              : "Reciente";
 
-        const dbCases: CaseSummary[] = dbPatients.map((p) => {
-          // Buscar las respuestas de este paciente
-          const respPaciente = (respuestas || []).filter((r) => r.paciente_id === p.id);
-          const phq9Row = respPaciente.find((r) => r.instrumento === "PHQ9");
-          const gad7Row = respPaciente.find((r) => r.instrumento === "GAD7");
+            return {
+              id: p.id,
+              initials: p.iniciales || "N/A",
+              studentName: `Estudiante ${p.iniciales || ""}`.trim(),
+              matricula: p.folio || "EQ-XXXX",
+              career: p.carrera || "TESH Huixquilucan",
+              semester: p.semestre ? `${p.semestre}º Semestre` : "Semestre no especificado",
+              riskLevel: nivelReal as RiskLevel,
+              status: (p.bloqueado ? "por_contactar" : "atendido") as CaseStatus,
+              summary: `Tamizaje con folio ${p.folio || "N/A"}. Nivel: ${nivelReal}. ${
+                p.bloqueado ? "En revisión (bloqueado)." : "Liberado."
+              }`,
+              lastCheckIn: dateStr,
+              accompanimentSummary: `Folio ${p.folio || "N/A"} · PHQ-9: ${phq9Row?.total ?? "N/A"} · GAD-7: ${gad7Row?.total ?? "N/A"}`,
+              phq9: phq9Row?.total ?? 0,
+              gad7: gad7Row?.total ?? 0,
+              bloqueado: Boolean(p.bloqueado),
+              alertCount: alertasPaciente.length,
+            };
+          });
 
-          // Nivel real: el más alto entre PHQ-9 y GAD-7
-          const rango: Record<string, number> = { verde: 0, amarillo: 1, rojo: 2 };
-          const niveles = [phq9Row?.nivel, gad7Row?.nivel].filter(Boolean) as string[];
-          const nivelReal =
-            niveles.length > 0
-              ? niveles.reduce(
-                  (max, n) => ((rango[n] ?? 0) >= (rango[max] ?? 0) ? n : max),
-                  niveles[0],
-                )
-              : p.bloqueado
-                ? "amarillo"
-                : "verde";
-
-          // Contar alertas
-          const alertasPaciente = (alertasData || []).filter((a) => a.paciente_id === p.id);
-
-          const dateStr = p.fecha_registro
-            ? new Date(p.fecha_registro).toLocaleDateString("es-MX", {
-                day: "numeric",
-                month: "short",
-                year: "numeric",
-              })
-            : "Reciente";
-
-          return {
-            id: p.id,
-            initials: p.iniciales || "N/A",
-            studentName: `Estudiante ${p.iniciales || ""}`.trim(),
-            matricula: p.folio || "EQ-XXXX",
-            career: "TESH Huixquilucan",
-            semester: p.semestre ? `${p.semestre}º Semestre` : "Semestre no especificado",
-            riskLevel: nivelReal as RiskLevel,
-            status: (p.bloqueado ? "por_contactar" : "atendido") as CaseStatus,
-            summary: `Tamizaje con folio ${p.folio || "N/A"}. Nivel: ${nivelReal}. ${
-              p.bloqueado ? "En revisión (bloqueado)." : "Liberado."
-            }`,
-            lastCheckIn: dateStr,
-            accompanimentSummary: `Folio ${p.folio || "N/A"} · PHQ-9: ${phq9Row?.total ?? "N/A"} · GAD-7: ${gad7Row?.total ?? "N/A"}`,
-            phq9: phq9Row?.total ?? 0,
-            gad7: gad7Row?.total ?? 0,
-            bloqueado: Boolean(p.bloqueado),
-            alertCount: alertasPaciente.length,
-          };
-        });
-
-        console.log("casos mapeados:", dbCases.length);
-        setCases(dbCases);
-        return;
-      } else {
-        console.warn("Sin pacientes en BD o error — usando mock data");
+          setCases(dbCases);
+          return;
+        }
       }
     } catch (err) {
-      console.error("Error en refreshCases:", err);
+      if (isRealSession) {
+        console.error("Error al consultar casos de pacientes:", err);
+        setCases([]);
+        return;
+      }
     }
-    // Fallback a mock solo si la BD falló completamente
+
+    if (isRealSession) {
+      setCases([]);
+      return;
+    }
+
     setCases(getPsychologistCases());
-  }, []);
+  }, [isRealUser]);
 
   const handleLiberarPaciente = async (caseId: string) => {
     const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
@@ -313,7 +314,6 @@ export function PsychologistDashboard() {
           toast.error(dbError);
           return;
         }
-        console.warn("Aviso al actualizar bloqueo en Supabase:", dbError);
       }
 
       setCases((prev) =>

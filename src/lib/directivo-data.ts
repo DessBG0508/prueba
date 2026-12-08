@@ -404,9 +404,12 @@ function emptySemesterData(): SemesterBarData[] {
 }
 
 function normalizeCareerName(value: unknown): string {
-  return String(value || "")
+  const cleaned = String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .trim()
     .toLowerCase();
+  return cleaned.replace(/^(ing\.?\s+en\s+|ing\.?\s+|lic\.?\s+en\s+|lic\.?\s+)/, "").trim();
 }
 
 function parseSemestreNum(value: unknown): number | null {
@@ -576,34 +579,46 @@ export async function getDirectivoDashboardData(
 
   // 3. Total de canalizaciones (solo conteo numérico)
   try {
-    const { data: canRows, error } = await supabase.from("canalizaciones").select("id, carrera");
+    const { data: canRows, error } = await supabase
+      .from("canalizaciones")
+      .select("id, estudiante_id");
     if (!error && Array.isArray(canRows)) {
       totalCanalizaciones =
         careerFilter === "all"
           ? canRows.length
-          : canRows.filter(
-              (c) => normalizeCareerName(c.carrera) === normalizeCareerName(careerFilter),
-            ).length;
+          : canRows.filter((c) => {
+              const meta = c.estudiante_id
+                ? profileMetaMap.get(String(c.estudiante_id))
+                : undefined;
+              return meta
+                ? normalizeCareerName(meta.carrera) === normalizeCareerName(careerFilter)
+                : false;
+            }).length;
     }
   } catch {
     totalCanalizaciones = 0;
   }
 
-  // 4. Total de citas agendadas y completadas
+  // 4. Total de citas agendadas y completadas (desde tabla sesiones)
   try {
-    const { data: citasRows, error } = await supabase
-      .from("solicitudes_cita")
-      .select("estado, carrera");
-    if (!error && Array.isArray(citasRows)) {
-      const filteredCitas =
+    const { data: sesRows, error } = await supabase
+      .from("sesiones")
+      .select("estado, estudiante_id");
+    if (!error && Array.isArray(sesRows)) {
+      const filteredSes =
         careerFilter === "all"
-          ? citasRows
-          : citasRows.filter(
-              (c) => normalizeCareerName(c.carrera) === normalizeCareerName(careerFilter),
-            );
-      citasAgendadas = filteredCitas.filter((c) => c.estado !== "cancelada").length;
-      citasCompletadas = filteredCitas.filter(
-        (c) => c.estado === "completada" || c.estado === "realizada",
+          ? sesRows
+          : sesRows.filter((s) => {
+              const meta = s.estudiante_id
+                ? profileMetaMap.get(String(s.estudiante_id))
+                : undefined;
+              return meta
+                ? normalizeCareerName(meta.carrera) === normalizeCareerName(careerFilter)
+                : false;
+            });
+      citasAgendadas = filteredSes.filter((s) => s.estado !== "cancelada").length;
+      citasCompletadas = filteredSes.filter(
+        (s) => s.estado === "completada" || s.estado === "realizada",
       ).length;
     }
   } catch {
@@ -741,10 +756,10 @@ export async function getDirectivoInstitutionalStats(
 
   // 3. Total de citas agendadas y completadas (solo conteos)
   try {
-    const { data: citasRows, error } = await supabase.from("solicitudes_cita").select("estado");
-    if (!error && Array.isArray(citasRows) && citasRows.length > 0) {
-      citasAgendadas = citasRows.filter((c) => c.estado !== "cancelada").length;
-      citasCompletadas = citasRows.filter(
+    const { data: sesRows, error } = await supabase.from("sesiones").select("estado");
+    if (!error && Array.isArray(sesRows) && sesRows.length > 0) {
+      citasAgendadas = sesRows.filter((c) => c.estado !== "cancelada").length;
+      citasCompletadas = sesRows.filter(
         (c) => c.estado === "realizada" || c.estado === "completada",
       ).length;
     } else if (typeof localStorage !== "undefined") {

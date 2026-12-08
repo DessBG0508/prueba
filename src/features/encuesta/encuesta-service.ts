@@ -620,11 +620,8 @@ export async function triggerEnvioEncuesta(params: {
         mensaje: `Disparador PB-021 activado por ${textoTipo}. Notificación enviada vía Edge Function 'enviar-encuesta' a ${destinoEmail}.`,
       };
     }
-  } catch (edgeErr) {
-    console.warn(
-      "[triggerEnvioEncuesta] Aviso: Edge Function no disponible o sin conexión. Ejecutando fallback:",
-      edgeErr,
-    );
+  } catch {
+    // Fallback al servicio directo Resend o cola local
   }
 
   // 2. Fallback: Envío directo mediante Resend SMTP / REST API o cola local

@@ -131,29 +131,20 @@ export function PerfilPage() {
       }
 
       try {
-        let res = await supabase
-          .from("profiles")
-          .select(
-            "id, nombre, matricula, email, carrera, semestre, grupo, modo_acompaniamiento, modo_acompanamiento",
-          )
-          .eq("id", uid)
-          .maybeSingle();
-
-        if (res.error && res.error.message.includes("does not exist")) {
-          res = await supabase
-            .from("profiles")
-            .select("id, nombre, matricula, carrera, semestre, grupo, modo_acompaniamiento")
-            .eq("id", uid)
-            .maybeSingle();
-        }
+        const res = await supabase.from("profiles").select("*").eq("id", uid).maybeSingle();
 
         if (!res.error && res.data && isMounted) {
-          const loadedNombre = res.data.nombre || user?.name || "";
-          const loadedSemestre = res.data.semestre || user?.semestre || "";
-          const loadedGrupo = res.data.grupo || user?.grupo || "";
-          const loadedCarrera = res.data.carrera || user?.carrera || "";
-          const loadedMatricula = res.data.matricula || user?.matricula || "";
-          const loadedEmail = res.data.email || user?.email || "";
+          const loadedNombre = res.data.nombre ? String(res.data.nombre) : user?.name || "";
+          const loadedSemestre =
+            res.data.semestre !== undefined && res.data.semestre !== null
+              ? String(res.data.semestre)
+              : user?.semestre || "";
+          const loadedGrupo = res.data.grupo ? String(res.data.grupo) : user?.grupo || "";
+          const loadedCarrera = res.data.carrera ? String(res.data.carrera) : user?.carrera || "";
+          const loadedMatricula = res.data.matricula
+            ? String(res.data.matricula)
+            : user?.matricula || "";
+          const loadedEmail = res.data.email ? String(res.data.email) : user?.email || "";
 
           if (loadedNombre) setNombre(loadedNombre);
           if (loadedSemestre) setSemestre(loadedSemestre);
@@ -172,9 +163,7 @@ export function PerfilPage() {
           const remoteVal =
             res.data.modo_acompaniamiento !== undefined && res.data.modo_acompaniamiento !== null
               ? Boolean(res.data.modo_acompaniamiento)
-              : res.data.modo_acompanamiento !== undefined && res.data.modo_acompanamiento !== null
-                ? Boolean(res.data.modo_acompanamiento)
-                : false;
+              : false;
           setModoAcompanamiento(remoteVal);
           try {
             localStorage.setItem("equilibra_modo_acompanamiento", remoteVal ? "true" : "false");
@@ -182,8 +171,8 @@ export function PerfilPage() {
             // ignore
           }
         }
-      } catch (err) {
-        console.warn("Aviso al consultar perfil desde Supabase:", err);
+      } catch {
+        // Fallback silencioso al estado local del usuario
       }
     }
 
@@ -319,15 +308,27 @@ export function PerfilPage() {
 
     setIsSavingProfile(true);
     try {
-      const { error } = await supabase
-        .from("profiles")
-        .update({
-          nombre: nombre.trim(),
-          semestre: semestre.trim(),
-          grupo: grupo.trim(),
-          carrera: carrera.trim(),
-        })
-        .eq("id", uid);
+      const semDigits = semestre.replace(/\D/g, "");
+      const semValue = semDigits ? parseInt(semDigits, 10) : 1;
+      const updatePayload: Record<string, unknown> = {
+        nombre: nombre.trim(),
+        semestre: Number.isFinite(semValue) && semValue > 0 ? semValue : 1,
+        grupo: grupo.trim(),
+        carrera: carrera.trim(),
+      };
+
+      let { error } = await supabase.from("profiles").update(updatePayload).eq("id", uid);
+
+      if (error && error.message.toLowerCase().includes("type")) {
+        const retry = await supabase
+          .from("profiles")
+          .update({
+            ...updatePayload,
+            semestre: semestre.trim(),
+          })
+          .eq("id", uid);
+        error = retry.error;
+      }
 
       if (error) {
         // 4. Si un guardado falla por permisos, mostrar aviso discreto y no cambiar el estado de los campos

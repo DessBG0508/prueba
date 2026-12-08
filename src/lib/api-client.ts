@@ -94,8 +94,8 @@ export async function saveCheckIn(
       if (session?.user?.id) {
         activeUserId = session.user.id;
       }
-    } catch (sessionErr) {
-      console.warn("No se pudo obtener la sesión activa de Supabase:", sessionErr);
+    } catch {
+      // Continuar con activeUserId explícito si existe
     }
   }
 
@@ -216,21 +216,16 @@ export async function triggerRedAlert(
       const isDemoSession = !studentId || !UUID_REGEX.test(studentId);
 
       if (!isDemoSession) {
-        const { error } = await supabase.from("alertas").insert([
+        await supabase.from("alertas").insert([
           {
             tipo: "emergencia",
             mensaje: "Botón de auxilio presionado por el usuario",
             atendida: false,
           },
         ]);
-        if (error) {
-          const causaReal = parseSupabaseError(error);
-          console.warn("Supabase alertas insert:", causaReal);
-        }
       }
-    } catch (err) {
-      const causaReal = parseSupabaseError(err);
-      console.warn("Aviso al registrar alerta en Supabase:", causaReal);
+    } catch {
+      // No bloquear respuesta de auxilio al usuario
     }
   }
 
@@ -405,8 +400,7 @@ export async function parseEdgeFunctionPayload(
       return raw as Record<string, unknown>;
     }
     return null;
-  } catch (parseErr) {
-    console.warn("[Tamizaje] No se pudo parsear respuesta JSON de Edge Function:", parseErr);
+  } catch {
     return null;
   }
 }

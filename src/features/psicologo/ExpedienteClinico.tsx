@@ -410,7 +410,6 @@ export const ExpedienteClinico: React.FC<ExpedienteClinicoProps> = ({
           toast.error(`No se pudo guardar en Supabase: ${error.message}`);
           return;
         }
-        console.warn("Aviso al guardar en expedientes_clinicos de Supabase:", error);
         toast.success(
           `Expediente ${camposParaGuardar.numero_expediente} guardado localmente (copia segura protegida).`,
         );

@@ -55,7 +55,9 @@ import { EquilibraBrand } from "@/components/ui/equilibra-brand";
 import { useAuth } from "@/lib/auth-context";
 import { BRAND } from "@/lib/branding";
 import {
+  createCanalizacion,
   createCanalizacionesBatch,
+  getAllStudentsForTutorCanalizacion,
   getCanalizaciones,
   getGroupStudents,
   getTutorGroupAssignments,
@@ -134,6 +136,7 @@ export function TutorDashboard() {
 
   const [assignments, setAssignments] = useState<TutorGrupoAssignment[]>([]);
   const [studentsByGroup, setStudentsByGroup] = useState<Record<string, TutorStudentItem[]>>({});
+  const [catalogStudents, setCatalogStudents] = useState<TutorStudentItem[]>([]);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [alerts, setAlerts] = useState<AlertaInasistencia[]>([]);
   const [canalizaciones, setCanalizaciones] = useState<CanalizacionRecord[]>([]);
@@ -149,6 +152,14 @@ export function TutorDashboard() {
   const [motivoCanalizacion, setMotivoCanalizacion] = useState("");
   const [urgenciaObservacion, setUrgenciaObservacion] = useState<CanalizacionPrioridad>("normal");
   const [isSubmittingCanalizacion, setIsSubmittingCanalizacion] = useState(false);
+
+  // Modal de canalización directa desde el tablero principal (funciona incluso sin grupo asignado)
+  const [showDirectCanalizarModal, setShowDirectCanalizarModal] = useState(false);
+  const [directStudentSearch, setDirectStudentSearch] = useState("");
+  const [directStudentId, setDirectStudentId] = useState("");
+  const [directUrgencia, setDirectUrgencia] = useState<CanalizacionPrioridad>("alta");
+  const [directMotivo, setDirectMotivo] = useState("");
+  const [isSubmittingDirect, setIsSubmittingDirect] = useState(false);
 
   const activeGroup = useMemo(
     () => assignments.find((a) => a.id === activeGroupId) || null,
@@ -172,7 +183,7 @@ export function TutorDashboard() {
       });
       setAssignments(tutorGroups);
 
-      const [groupStudentPairs, unreadAlerts, myCanalizaciones] = await Promise.all([
+      const [groupStudentPairs, unreadAlerts, myCanalizaciones, allStudents] = await Promise.all([
         Promise.all(
           tutorGroups.map(async (g) => {
             const list = await getGroupStudents(g.carrera, g.grupo, g.semestre);
@@ -181,6 +192,7 @@ export function TutorDashboard() {
         ),
         getUnreadTutorAlerts(user.id),
         getCanalizaciones({ tutorId: user.id }),
+        getAllStudentsForTutorCanalizacion(),
       ]);
 
       const nextMap: Record<string, TutorStudentItem[]> = {};
@@ -189,6 +201,7 @@ export function TutorDashboard() {
       }
 
       setStudentsByGroup(nextMap);
+      setCatalogStudents(allStudents);
       setAlerts(unreadAlerts);
       setCanalizaciones(myCanalizaciones);
     } catch (err) {
@@ -311,6 +324,80 @@ export function TutorDashboard() {
     setUrgenciaObservacion("normal");
   };
 
+  const directStudentOptions = useMemo(() => {
+    const groupStudentsFlat = Object.values(studentsByGroup).flat();
+    const seen = new Set<string>();
+    const combined: TutorStudentItem[] = [];
+    for (const st of [...groupStudentsFlat, ...catalogStudents]) {
+      if (!seen.has(st.id)) {
+        seen.add(st.id);
+        combined.push(st);
+      }
+    }
+    const q = directStudentSearch.trim().toLowerCase();
+    return combined.filter(
+      (s) =>
+        q === "" ||
+        s.nombre.toLowerCase().includes(q) ||
+        s.matricula.toLowerCase().includes(q) ||
+        s.carrera.toLowerCase().includes(q) ||
+        s.grupo.toLowerCase().includes(q),
+    );
+  }, [studentsByGroup, catalogStudents, directStudentSearch]);
+
+  const handleOpenDirectCanalizar = () => {
+    setDirectStudentSearch("");
+    const firstEligible =
+      directStudentOptions.find((s) => !hasPendingCanalizacion(s)) || directStudentOptions[0];
+    setDirectStudentId(firstEligible?.id || "");
+    setDirectUrgencia("alta");
+    setDirectMotivo("");
+    setShowDirectCanalizarModal(true);
+  };
+
+  const handleSubmitDirectCanalizacion = async () => {
+    if (!user?.id || !directStudentId) {
+      toast.error("Selecciona un estudiante para enviar la canalización.");
+      return;
+    }
+    if (!directMotivo.trim()) {
+      toast.error("Describe el motivo de canalización u observación de alerta.");
+      return;
+    }
+    const targetStudent = directStudentOptions.find((s) => s.id === directStudentId);
+    if (!targetStudent) {
+      toast.error("No se encontró el estudiante seleccionado.");
+      return;
+    }
+
+    setIsSubmittingDirect(true);
+    try {
+      const res = await createCanalizacion({
+        tutor_id: user.id,
+        tutor_nombre: user.name,
+        estudiante_id: targetStudent.id,
+        estudiante_nombre: targetStudent.nombre,
+        carrera: targetStudent.carrera,
+        grupo: targetStudent.grupo,
+        semestre: targetStudent.semestre,
+        motivo: directMotivo,
+        prioridad: directUrgencia,
+      });
+
+      if (!res.ok || !res.canalizacion) {
+        toast.error(res.error || "No se pudo registrar la canalización.");
+        return;
+      }
+
+      setCanalizaciones((prev) => [res.canalizacion!, ...prev]);
+      toast.success(`Canalización enviada a Psicología para ${targetStudent.nombre}.`);
+      setShowDirectCanalizarModal(false);
+      setDirectMotivo("");
+    } finally {
+      setIsSubmittingDirect(false);
+    }
+  };
+
   const handleSubmitCanalizacion = async () => {
     if (canalizarTargets.length === 0 || !user?.id) return;
     if (!motivoCanalizacion.trim()) {
@@ -398,6 +485,16 @@ export function TutorDashboard() {
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-auto">
+          <Button
+            type="button"
+            size="sm"
+            onClick={handleOpenDirectCanalizar}
+            className="rounded-lg bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-semibold h-9"
+          >
+            <UserPlus className="size-3.5 sm:mr-1.5" />
+            <span className="hidden sm:inline">Canalizar estudiante</span>
+          </Button>
+
           <button
             type="button"
             onClick={scrollToAlerts}
@@ -507,13 +604,25 @@ export function TutorDashboard() {
                   ))}
                 </div>
               ) : assignments.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center">
-                  <p className="text-sm font-semibold text-foreground">
-                    No tienes grupos activos asignados actualmente.
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Solicita al departamento Directivo la asignación de tus grupos en el sistema.
-                  </p>
+                <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center space-y-3">
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">
+                      No tienes grupos activos asignados actualmente.
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      Solicita a Coordinación Académica la asignación de tus grupos (ej. PA o grupo
+                      semestral), o envía una canalización directa a Psicología desde aquí.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleOpenDirectCanalizar}
+                    className="rounded-lg bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-semibold h-9"
+                  >
+                    <UserPlus className="mr-1.5 size-3.5" />
+                    Canalizar estudiante a Psicología
+                  </Button>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1042,6 +1151,115 @@ export function TutorDashboard() {
             >
               <Send className="mr-1.5 size-3.5" />
               {isSubmittingCanalizacion ? "Enviando..." : "Confirmar canalización"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal de Canalización Directa (disponible incluso sin grupo asignado) */}
+      <Dialog
+        open={showDirectCanalizarModal}
+        onOpenChange={(open) => {
+          if (!open && !isSubmittingDirect) setShowDirectCanalizarModal(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold text-[#1B198F] dark:text-foreground">
+              Canalizar estudiante a Psicología
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Selecciona al estudiante y describe tu observación o alerta académica para notificar
+              inmediatamente al área de Psicología.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="direct-student-search" className="text-xs font-bold">
+                Buscar estudiante (nombre, matrícula, carrera o grupo)
+              </Label>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+                <Input
+                  id="direct-student-search"
+                  value={directStudentSearch}
+                  onChange={(e) => setDirectStudentSearch(e.target.value)}
+                  placeholder="Filtrar estudiantes..."
+                  className="pl-9 rounded-lg text-xs h-9"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="direct-student-select" className="text-xs font-bold">
+                Estudiante <span className="text-rose-600">*</span>
+              </Label>
+              <select
+                id="direct-student-select"
+                value={directStudentId}
+                onChange={(e) => setDirectStudentId(e.target.value)}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+              >
+                <option value="">— Selecciona un estudiante —</option>
+                {directStudentOptions.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.nombre} · {st.matricula} ({st.carrera} / {st.grupo})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="direct-urgencia-select" className="text-xs font-bold">
+                Prioridad / Urgencia
+              </Label>
+              <select
+                id="direct-urgencia-select"
+                value={directUrgencia}
+                onChange={(e) => setDirectUrgencia(e.target.value as CanalizacionPrioridad)}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+              >
+                <option value="baja">Baja — Seguimiento preventivo</option>
+                <option value="normal">Normal — Observación académica o conductual</option>
+                <option value="alta">Alta — Alerta o inasistencias recientes</option>
+                <option value="urgente">Urgente — Atención prioritaria en Psicología</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="direct-motivo-textarea" className="text-xs font-bold">
+                Motivo / Observación del tutor <span className="text-rose-600">*</span>
+              </Label>
+              <Textarea
+                id="direct-motivo-textarea"
+                rows={4}
+                value={directMotivo}
+                onChange={(e) => setDirectMotivo(e.target.value)}
+                placeholder="Describe la alerta, inasistencia o situación observada..."
+                className="rounded-lg text-xs sm:text-sm"
+              />
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isSubmittingDirect}
+              onClick={() => setShowDirectCanalizarModal(false)}
+              className="rounded-lg text-xs font-semibold"
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={isSubmittingDirect || !directStudentId || !directMotivo.trim()}
+              onClick={handleSubmitDirectCanalizacion}
+              className="rounded-lg bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-semibold"
+            >
+              <Send className="mr-1.5 size-3.5" />
+              {isSubmittingDirect ? "Enviando..." : "Enviar canalización"}
             </Button>
           </DialogFooter>
         </DialogContent>

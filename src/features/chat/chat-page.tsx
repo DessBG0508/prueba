@@ -762,8 +762,7 @@ export function ChatPage() {
             });
           }
         }
-      } catch (err) {
-        console.warn("Aviso al consultar estado de bloqueo de paciente:", err);
+      } catch {
         if (isMounted) setIsBlockedByBackend(false);
       }
     }
@@ -796,26 +795,16 @@ export function ChatPage() {
       const folioRef = blockedFolio || getStoredUserFolio(authUserId, user?.email) || "";
 
       try {
-        const [sesRes, solRes] = await Promise.allSettled([
-          supabase
-            .from("sesiones")
-            .select("estado, fecha, creado_en")
-            .eq("estudiante_id", authUserId)
-            .order("creado_en", { ascending: false })
-            .limit(1)
-            .maybeSingle(),
-          supabase
-            .from("solicitudes_cita")
-            .select("estado, fecha_cita, created_at, folio")
-            .eq("user_id", authUserId)
-            .order("created_at", { ascending: false })
-            .limit(1)
-            .maybeSingle(),
-        ]);
+        const { data: sesData, error: sesErr } = await supabase
+          .from("sesiones")
+          .select("estado, fecha, creado_en")
+          .eq("estudiante_id", authUserId)
+          .order("creado_en", { ascending: false })
+          .limit(1)
+          .maybeSingle();
 
-        let sesRow =
-          sesRes.status === "fulfilled" && !sesRes.value.error ? sesRes.value.data : null;
-        if (sesRes.status === "fulfilled" && sesRes.value.error) {
+        let sesRow = !sesErr ? sesData : null;
+        if (sesErr) {
           const sesFallback = await supabase
             .from("sesiones")
             .select("estado, fecha")
@@ -826,27 +815,20 @@ export function ChatPage() {
           if (!sesFallback.error) sesRow = sesFallback.data as typeof sesRow;
         }
 
-        let solRow =
-          solRes.status === "fulfilled" && !solRes.value.error ? solRes.value.data : null;
-        if (!solRow && folioRef) {
+        let hasSolicitudPendiente = false;
+        if (!sesRow && folioRef) {
           const solByFolio = await supabase
             .from("solicitudes_cita")
-            .select("estado, fecha_cita, created_at, folio")
-            .eq("folio", folioRef)
-            .order("created_at", { ascending: false })
+            .select("id")
+            .eq("folio_tamizaje", folioRef)
             .limit(1)
             .maybeSingle();
-          if (!solByFolio.error) solRow = solByFolio.data;
+          if (!solByFolio.error && solByFolio.data) {
+            hasSolicitudPendiente = true;
+          }
         }
 
-        const sesTime = sesRow ? new Date(sesRow.creado_en || sesRow.fecha || 0).getTime() : -1;
-        const solTime = solRow
-          ? new Date(solRow.created_at || solRow.fecha_cita || 0).getTime()
-          : -1;
-
-        const chosenEstado =
-          sesTime >= solTime && sesRow ? sesRow.estado : solRow ? solRow.estado : null;
-
+        const chosenEstado = sesRow?.estado || (hasSolicitudPendiente ? "pendiente" : null);
         const normalized = (chosenEstado || "").toLowerCase().trim();
         let nextStatus: "sin_cita" | "pendiente" | "realizada" | "no_asistio" = "sin_cita";
         if (normalized === "pendiente" || normalized === "confirmada") {
@@ -1004,15 +986,6 @@ export function ChatPage() {
 
   // REINICIAR CHAT COMPLETAMENTE: Permite al estudiante iniciar una evaluación limpia (solo si no está bloqueado)
   const handleResetChat = () => {
-    console.log("=== HANDLE RESET CHAT ===");
-    console.log("isDemoSession:", isDemoSession);
-    console.log("isBlockedByBackend:", isBlockedByBackend);
-    console.log("intraSessionRiskBlocked:", intraSessionRiskBlocked);
-    console.log("screeningState.step:", screeningState.step);
-    console.log("screeningState.nivel:", screeningState.nivel);
-    console.log("isRiskNivel:", isRiskNivel);
-    console.log("isEffectiveBlocked:", isEffectiveBlocked);
-
     const bloqueadoDirecto =
       !isDemoSession &&
       (isBlockedByBackend ||
@@ -1248,17 +1221,11 @@ export function ChatPage() {
         s.id === activeSession.id ? updatedSessionFinal : s,
       );
       persistSessions(finalSessions);
-      console.log("=== RESPUESTA TAMIZAJE (REINTENTO) ===");
-      console.log("nivel:", serverNivel, "| raw:", nestedData?.nivel);
-      console.log("bloqueado:", nestedData?.bloqueado);
-      console.log("alerta:", nestedData?.alerta);
-      console.log("folio:", officialFolio);
 
       const debeBloquear =
         serverNivel === "amarillo" || serverNivel === "rojo" || nestedData?.bloqueado === true;
 
       if (!isDemoSession && debeBloquear) {
-        console.log(">>> BLOQUEO ACTIVADO <<<");
         setIsBlockedByBackend(true);
         setIntraSessionRiskBlocked(true);
         setBlockedFolio(officialFolio || null);
@@ -1269,12 +1236,6 @@ export function ChatPage() {
           phq9Total,
           item9: item9Score,
           fecha: getTodayFormattedDate(),
-        });
-      } else {
-        console.log(">>> NO SE BLOQUEA <<<", {
-          isDemoSession,
-          nivel: serverNivel,
-          bloqueado: nestedData?.bloqueado,
         });
       }
       toast.success("Tamizaje registrado correctamente");
@@ -1304,8 +1265,8 @@ export function ChatPage() {
               carrera: user?.carrera,
               grupo: user?.grupo,
             });
-          } catch (retryAlertErr) {
-            console.warn("[AlertaRojo] Aviso al reintentar alerta al psicólogo:", retryAlertErr);
+          } catch {
+            // notificación en segundo plano no bloqueante
           }
         })();
       }
@@ -1539,8 +1500,8 @@ export function ChatPage() {
             carrera: user?.carrera,
             grupo: user?.grupo,
           });
-        } catch (alertaErr) {
-          console.warn("[CrisisKeyword] Aviso al disparar notificación al psicólogo:", alertaErr);
+        } catch {
+          // notificación en segundo plano no bloqueante
         }
       })();
 
@@ -1696,17 +1657,11 @@ export function ChatPage() {
         persistSessions(
           updatedSessionsInterim.map((s) => (s.id === activeSession.id ? updatedSessionFinal : s)),
         );
-        console.log("=== RESPUESTA TAMIZAJE ===");
-        console.log("nivel:", serverNivel, "| raw:", nestedData?.nivel);
-        console.log("bloqueado:", nestedData?.bloqueado);
-        console.log("alerta:", nestedData?.alerta);
-        console.log("folio:", officialFolio);
 
         const debeBloquear =
           serverNivel === "amarillo" || serverNivel === "rojo" || nestedData?.bloqueado === true;
 
         if (!isDemoSession && debeBloquear) {
-          console.log(">>> BLOQUEO ACTIVADO <<<");
           setIsBlockedByBackend(true);
           setIntraSessionRiskBlocked(true);
           setBlockedFolio(officialFolio || null);
@@ -1717,12 +1672,6 @@ export function ChatPage() {
             phq9Total,
             item9: item9Score,
             fecha: getTodayFormattedDate(),
-          });
-        } else {
-          console.log(">>> NO SE BLOQUEA <<<", {
-            isDemoSession,
-            nivel: serverNivel,
-            bloqueado: nestedData?.bloqueado,
           });
         }
         toast.success("Tamizaje completado con éxito");
@@ -1763,8 +1712,8 @@ export function ChatPage() {
                 carrera: user?.carrera,
                 grupo: user?.grupo,
               });
-            } catch (alertaErr) {
-              console.warn("[AlertaRojo] Aviso al disparar notificación al psicólogo:", alertaErr);
+            } catch {
+              // notificación en segundo plano no bloqueante
             }
           })();
         }

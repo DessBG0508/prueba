@@ -587,8 +587,8 @@ export async function actualizarEstadoCitaPsicologo(
           mensaje,
         });
       }
-    } catch (alertErr) {
-      console.warn("Aviso al crear alerta de inasistencia para tutor:", alertErr);
+    } catch {
+      // No bloquear cambio de estatus si falla alerta opcional de inasistencia
     }
   }
 

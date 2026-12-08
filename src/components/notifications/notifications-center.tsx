@@ -141,8 +141,8 @@ export function NotificationsCenter({
         setRedAlertsViewCount(count);
         setRealtimeRedCases(data as RedAlertItem[]);
       }
-    } catch (err) {
-      console.warn("Aviso al consultar vista para_psicologo en notificaciones:", err);
+    } catch {
+      // Ignorar fallo transitorio de vista
     }
   }, [role]);
 
@@ -162,20 +162,18 @@ export function NotificationsCenter({
   const fetchDbAlertsForPsychologist = useCallback(async () => {
     if (role !== "psicologo") return;
     try {
-      let { data, error } = await supabase
+      const { data: rawData, error } = await supabase
         .from("alertas")
-        .select("id, tipo, mensaje, atendida, paciente_id, fecha")
-        .eq("atendida", false)
-        .order("fecha", { ascending: false });
+        .select("*")
+        .eq("atendida", false);
 
-      if (error) {
-        const fallback = await supabase
-          .from("alertas")
-          .select("id, tipo, mensaje, atendida, paciente_id")
-          .eq("atendida", false);
-        data = fallback.data as typeof data;
-        error = fallback.error;
-      }
+      const data = Array.isArray(rawData)
+        ? [...rawData].sort((a, b) => {
+            const ta = new Date(String(a.fecha || a.created_at || 0)).getTime();
+            const tb = new Date(String(b.fecha || b.created_at || 0)).getTime();
+            return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+          })
+        : null;
 
       if (!error && Array.isArray(data)) {
         const mapped: AppNotification[] = data.map((row) => {
@@ -218,8 +216,9 @@ export function NotificationsCenter({
             actionLabel = "Ver caso";
           }
 
-          const fechaStr = row.fecha
-            ? new Date(String(row.fecha)).toLocaleDateString("es-MX", {
+          const rawFecha = row.fecha || row.created_at;
+          const fechaStr = rawFecha
+            ? new Date(String(rawFecha)).toLocaleDateString("es-MX", {
                 day: "2-digit",
                 month: "short",
               })

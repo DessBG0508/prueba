@@ -678,8 +678,8 @@ export function CitasPage() {
                   user?.matricula ||
                   "EQ-9374"
                 }
-                psicologoId="psy-001"
-                nombrePsicologo="Dra. Marta Gómez"
+                psicologoId={isRealUser ? undefined : "psy-001"}
+                nombrePsicologo={isRealUser ? "Área de Psicología TESH" : "Dra. Marta Gómez"}
                 fechaPrevia={pbFecha}
                 horaPrevia={pbHora}
                 onSelectSlot={handleSelectSlotPb}
@@ -690,7 +690,7 @@ export function CitasPage() {
               <FormularioSolicitud
                 fechaCita={pbFecha}
                 horaCita={pbHora}
-                nombrePsicologo="Dra. Marta Gómez"
+                nombrePsicologo={isRealUser ? "Área de Psicología TESH" : "Dra. Marta Gómez"}
                 onSubmit={handleSubmitSolicitudPb}
                 onCancel={() => setPbEtapa("calendario")}
                 isSubmitting={isSubmittingPb}

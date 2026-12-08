@@ -73,8 +73,7 @@ export function NotasVozModal({ paciente, open, onOpenChange }: NotasVozModalPro
         ];
         setNotas(mockNotas);
       }
-    } catch (err: unknown) {
-      console.warn("Excepción al cargar notas_voz:", err);
+    } catch {
       setErrorMessage("No fue posible cargar las notas de voz en este momento.");
     } finally {
       setIsLoading(false);

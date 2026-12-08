@@ -50,16 +50,12 @@ export async function enviarNotificacionEncuestaResend(
       };
     }
 
-    console.warn(
-      `[Resend Edge] Edge Function no disponible o en modo demo. Notificación registrada localmente para: ${params.destinatarioEmail} (Folio: ${params.folio}, Tipo: ${params.triggerTipo}).`,
-    );
     return {
       ok: true,
       messageId: `sim-resend-${Date.now()}`,
       modo: "simulado_local",
     };
-  } catch (error) {
-    console.warn("[Resend Edge Fallback]:", error);
+  } catch {
     return {
       ok: true,
       messageId: `sim-resend-${Date.now()}`,

@@ -131,18 +131,33 @@ async function fetchUserProfile(userId: string): Promise<{
   try {
     const { data, error } = await supabase
       .from("profiles")
-      .select("id, nombre, matricula, carrera, semestre, grupo, rol")
+      .select("*")
       .eq("id", userId)
       .maybeSingle();
 
     if (error || !data) return null;
+    const rawRol = String(data.rol || data.role || "estudiante")
+      .trim()
+      .toLowerCase();
+    const validRoles: UserRole[] = [
+      "estudiante",
+      "psicologo",
+      "jefatura",
+      "directivo",
+      "tutor",
+      "coordinador",
+    ];
+    const resolvedRol: UserRole = validRoles.includes(rawRol as UserRole)
+      ? (rawRol as UserRole)
+      : "estudiante";
+
     return {
-      nombre: data.nombre,
-      matricula: data.matricula,
-      carrera: data.carrera,
-      semestre: data.semestre,
-      grupo: data.grupo,
-      rol: data.rol as UserRole,
+      nombre: data.nombre || data.full_name || data.name || undefined,
+      matricula: data.matricula || undefined,
+      carrera: data.carrera || undefined,
+      semestre: data.semestre ? String(data.semestre) : undefined,
+      grupo: data.grupo ? String(data.grupo) : undefined,
+      rol: resolvedRol,
     };
   } catch {
     return null;
@@ -486,6 +501,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       if (data.user) {
+        if (data.session) {
+          try {
+            const semDigits = String(input.semestre ?? "").replace(/\D/g, "");
+            const semInt = semDigits ? parseInt(semDigits, 10) : 1;
+            const profilePayload: Record<string, unknown> = {
+              id: data.user.id,
+              nombre: input.name,
+              matricula: input.matricula,
+              carrera: input.carrera || "",
+              semestre: Number.isFinite(semInt) && semInt > 0 ? semInt : 1,
+              grupo: input.grupo || "",
+              rol: "estudiante",
+            };
+            const { error: profErr } = await supabase
+              .from("profiles")
+              .upsert(profilePayload, { onConflict: "id" });
+            if (profErr && profErr.message.toLowerCase().includes("integer") === false) {
+              // fallback silent if trigger already created profile
+            }
+          } catch {
+            // El trigger de BD puede encargarse si RLS bloquea upsert directo
+          }
+        }
+
         const activeUser: User = {
           id: data.user.id,
           name: input.name,

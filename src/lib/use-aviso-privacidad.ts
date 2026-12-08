@@ -325,7 +325,7 @@ export function useAvisoPrivacidad(): AvisoPrivacidadStatus {
 
       // 4. Persistir en la tabla avisos_aceptados en Supabase
       try {
-        const { error: errorAviso } = await supabase.from("avisos_aceptados").upsert(
+        await supabase.from("avisos_aceptados").upsert(
           {
             user_id: user.id,
             version_aviso: version,
@@ -333,11 +333,8 @@ export function useAvisoPrivacidad(): AvisoPrivacidadStatus {
           },
           { onConflict: "user_id" },
         );
-        if (errorAviso) {
-          console.warn("Aviso al registrar en avisos_aceptados:", errorAviso);
-        }
-      } catch (err) {
-        console.warn("Error al registrar en avisos_aceptados:", err);
+      } catch {
+        // Fallback silencioso en profiles y localStorage
       }
 
       // 5. Actualizar también en profiles para compatibilidad

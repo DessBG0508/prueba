@@ -24,13 +24,15 @@ interface CalendarioCitasProps {
 export const CalendarioCitas: React.FC<CalendarioCitasProps> = ({
   folioEstudiante = "EQ-9374",
   psicologoId = "psy-001",
-  nombrePsicologo = "Dra. Marta Gómez",
+  nombrePsicologo = "Área de Psicología TESH",
   onSelectSlot,
   fechaPrevia,
   horaPrevia,
 }) => {
-  // Inicializar en noviembre 2026 (mes del semestre TESH actual)
-  const [currentMonthDate, setCurrentMonthDate] = useState<Date>(() => new Date(2026, 10, 1));
+  const [currentMonthDate, setCurrentMonthDate] = useState<Date>(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
   const [selectedDateStr, setSelectedDateStr] = useState<string>(fechaPrevia || "");
   const [selectedHora, setSelectedHora] = useState<string>(horaPrevia || "");
   const [horasOcupadas, setHorasOcupadas] = useState<string[]>([]);

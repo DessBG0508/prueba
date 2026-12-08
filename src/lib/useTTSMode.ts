@@ -185,11 +185,7 @@ export function useTTSMode(): UseTTSModeReturn {
         currentUtteranceRef.current = null;
       };
 
-      utterance.onerror = (e) => {
-        // Ignorar interrupciones manuales por cancelación
-        if (e.error !== "canceled" && e.error !== "interrupted") {
-          console.warn("[useTTSMode] Error en reproducción de voz:", e);
-        }
+      utterance.onerror = () => {
         setIsSpeaking(false);
         setIsPaused(false);
         currentUtteranceRef.current = null;

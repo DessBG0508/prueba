@@ -198,13 +198,15 @@ export function SemaforoPacientes() {
         }
 
         // Fallback secundario únicamente a la tabla pacientes en BD si la vista fallara
-        const { data: pacientesDb, error: pacErr } = await supabase
-          .from("pacientes")
-          .select("*")
-          .order("fecha_registro", { ascending: false });
+        const { data: pacientesDb, error: pacErr } = await supabase.from("pacientes").select("*");
 
         if (!pacErr && Array.isArray(pacientesDb)) {
-          const mapped: PacienteParaPsicologo[] = pacientesDb.map((p: Record<string, unknown>) => ({
+          const sortedDb = [...pacientesDb].sort((a, b) => {
+            const ta = new Date(String(a.fecha_registro || a.created_at || a.fecha || 0)).getTime();
+            const tb = new Date(String(b.fecha_registro || b.created_at || b.fecha || 0)).getTime();
+            return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+          });
+          const mapped: PacienteParaPsicologo[] = sortedDb.map((p: Record<string, unknown>) => ({
             folio: String(p.folio || p.id),
             iniciales: String(p.iniciales || "E.A."),
             edad: p.edad !== undefined && p.edad !== null ? Number(p.edad) : null,
@@ -218,7 +220,8 @@ export function SemaforoPacientes() {
             item9: 0,
             bloqueado: Boolean(p.bloqueado),
             tiene_alerta_activa: Boolean(p.bloqueado),
-            ultimo_tamizaje: p.fecha_registro ? String(p.fecha_registro) : null,
+            ultimo_tamizaje:
+              p.fecha_registro || p.created_at ? String(p.fecha_registro || p.created_at) : null,
             alertas_pendientes: p.bloqueado ? 1 : 0,
           }));
           setPacientes(mapped);
@@ -232,12 +235,6 @@ export function SemaforoPacientes() {
       }
 
       if (error || !Array.isArray(data) || data.length === 0) {
-        if (error) {
-          console.warn(
-            "Aviso al consultar vista para_psicologo, activando fallback silencioso a demo:",
-            error.message,
-          );
-        }
         // Fallback silencioso a datos de demostración solo para sesiones demo
         const mockCases = getPsychologistCases();
         const fallbackPacientes = mockCases.map(mockCaseToPaciente);
@@ -256,7 +253,6 @@ export function SemaforoPacientes() {
         );
         return;
       }
-      console.warn("Aviso al consultar vista para_psicologo, activando fallback silencioso:", err);
       const mockCases = getPsychologistCases();
       const fallbackPacientes = mockCases.map(mockCaseToPaciente);
       setPacientes(fallbackPacientes);

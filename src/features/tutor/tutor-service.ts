@@ -1,4 +1,12 @@
-import { supabase, hasRealSupabaseSession, UUID_REGEX } from "@/lib/supabase";
+import { createClient } from "@supabase/supabase-js";
+import {
+  supabase,
+  supabaseUrl,
+  supabaseAnonKey,
+  hasRealSupabaseSession,
+  UUID_REGEX,
+} from "@/lib/supabase";
+import { TESH_CAREERS } from "@/lib/directivo-data";
 
 export type CanalizacionPrioridad = "baja" | "normal" | "alta" | "urgente";
 export type CanalizacionEstado = "pendiente" | "aceptada" | "rechazada" | "completada";
@@ -15,15 +23,7 @@ export interface TutorProfile {
   rol?: string;
 }
 
-export const TESH_TUTORIAS_CARRERAS = [
-  "Ing. en Sistemas Computacionales",
-  "Ing. Industrial",
-  "Ing. en Gestión Empresarial",
-  "Contaduría Pública",
-  "Administración",
-  "Arquitectura",
-  "Derecho",
-] as const;
+export const TESH_TUTORIAS_CARRERAS = TESH_CAREERS;
 
 export const TESH_PERIODOS_SUGERIDOS = ["2026-1", "2026-2", "2027-1", "2027-2"] as const;
 
@@ -95,6 +95,7 @@ const TUTORES_GRUPO_KEY = "equilibra_tutores_grupo_v1";
 const CANALIZACIONES_KEY = "equilibra_canalizaciones_v1";
 const ALERTAS_TUTOR_KEY = "equilibra_alertas_inasistencia_v1";
 const DEMO_STUDENTS_KEY = "equilibra_demo_students_v1";
+const DEMO_TUTORS_KEY = "equilibra_demo_tutores_v1";
 
 const DEMO_TUTOR_PROFILES: TutorProfile[] = [
   {
@@ -122,7 +123,7 @@ const DEMO_TUTOR_PROFILES: TutorProfile[] = [
     nombre: "Mtro. Héctor Ramírez",
     email: "hector.tutor@tesh.mx",
     matricula: "TUT-40108",
-    carrera: "Ing. en Gestión Empresarial",
+    carrera: "Ing. Mecatrónica",
     grupo: "401",
     semestre: "4",
     rol: "tutor",
@@ -132,7 +133,7 @@ const DEMO_TUTOR_PROFILES: TutorProfile[] = [
     nombre: "Mtra. Patricia Morales",
     email: "patricia.tutor@tesh.mx",
     matricula: "TUT-20112",
-    carrera: "Contaduría Pública",
+    carrera: "Lic. en Administración",
     grupo: "201",
     semestre: "2",
     rol: "tutor",
@@ -142,7 +143,7 @@ const DEMO_TUTOR_PROFILES: TutorProfile[] = [
     nombre: "Mtro. Roberto Aguilar",
     email: "roberto.tutor@tesh.mx",
     matricula: "TUT-10105",
-    carrera: "Arquitectura",
+    carrera: "Ing. Civil",
     grupo: "101",
     semestre: "1",
     rol: "tutor",
@@ -262,7 +263,7 @@ const SEED_STUDENTS_DEMO: TutorStudentItem[] = [
     id: "demo-student-ige-401-1",
     nombre: "Mariana Vega",
     matricula: "202320114",
-    carrera: "Ing. en Gestión Empresarial",
+    carrera: "Ing. Mecatrónica",
     grupo: "401",
     semestre: "4",
   },
@@ -270,7 +271,7 @@ const SEED_STUDENTS_DEMO: TutorStudentItem[] = [
     id: "demo-student-cp-201-1",
     nombre: "Luis Ángel Pérez",
     matricula: "202510088",
-    carrera: "Contaduría Pública",
+    carrera: "Lic. en Gastronomía",
     grupo: "201",
     semestre: "2",
   },
@@ -278,7 +279,7 @@ const SEED_STUDENTS_DEMO: TutorStudentItem[] = [
     id: "demo-student-adm-101-1",
     nombre: "Andrea Castillo",
     matricula: "202610042",
-    carrera: "Administración",
+    carrera: "Lic. en Administración",
     grupo: "101",
     semestre: "1",
   },
@@ -286,7 +287,7 @@ const SEED_STUDENTS_DEMO: TutorStudentItem[] = [
     id: "demo-student-arq-501-1",
     nombre: "Sebastián Domínguez",
     matricula: "202310720",
-    carrera: "Arquitectura",
+    carrera: "Ing. Civil",
     grupo: "501",
     semestre: "5",
   },
@@ -294,7 +295,7 @@ const SEED_STUDENTS_DEMO: TutorStudentItem[] = [
     id: "demo-student-der-701-1",
     nombre: "Renata Mendoza",
     matricula: "202210890",
-    carrera: "Derecho",
+    carrera: "Lic. en Biología",
     grupo: "701",
     semestre: "7",
   },
@@ -379,7 +380,16 @@ function writeLocal<T>(key: string, list: T[]): void {
 }
 
 function normalizeText(value?: string | null): string {
-  return (value || "").trim().toLowerCase();
+  return (value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeCareerKey(value?: string | null): string {
+  const clean = normalizeText(value);
+  return clean.replace(/^(ing\.?\s+en\s+|ing\.?\s+|lic\.?\s+en\s+|lic\.?\s+)/, "").trim();
 }
 
 function normalizeSemestre(value?: string | number | null): string {
@@ -388,12 +398,37 @@ function normalizeSemestre(value?: string | number | null): string {
   return digits ? digits[0] : raw.toLowerCase();
 }
 
+function parseSemestreInt(value?: string | number | null): number {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  const n = digits ? parseInt(digits, 10) : 1;
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
 function buildInitials(name?: string | null): string {
   const clean = (name || "").trim();
   if (!clean) return "E.T.";
   const parts = clean.split(/\s+/).filter(Boolean);
   if (parts.length === 1) return `${parts[0][0].toUpperCase()}.`;
   return `${parts[0][0].toUpperCase()}.${parts[1][0].toUpperCase()}.`;
+}
+
+function mapProfileRowToTutor(p: Record<string, unknown>): TutorProfile {
+  const resolvedName =
+    p.nombre || p.full_name || p.name || p.email
+      ? String(p.nombre || p.full_name || p.name || p.email)
+      : "Tutor TESH";
+  return {
+    id: String(p.id),
+    nombre: resolvedName,
+    email: p.email ? String(p.email) : undefined,
+    matricula: p.matricula ? String(p.matricula) : undefined,
+    carrera: p.carrera ? String(p.carrera) : undefined,
+    semestre: p.semestre ? String(p.semestre) : undefined,
+    grupo: p.grupo ? String(p.grupo) : undefined,
+    rol: String(p.rol || p.role || "tutor")
+      .trim()
+      .toLowerCase(),
+  };
 }
 
 export async function getAuthenticatedUid(): Promise<string | null> {
@@ -409,45 +444,310 @@ export async function getAuthenticatedUid(): Promise<string | null> {
 }
 
 /**
- * Obtener lista de perfiles con rol = 'tutor'
+ * Obtener lista de perfiles con rol = 'tutor' (insensible a mayúsculas y esquema rol/role)
  */
 export async function getTutorProfiles(): Promise<TutorProfile[]> {
   const isRealSession = await hasRealSupabaseSession();
   try {
-    let { data, error } = await supabase
-      .from("profiles")
-      .select("id, nombre, matricula, carrera, semestre, grupo, rol")
-      .eq("rol", "tutor")
-      .order("nombre", { ascending: true });
-
-    if (error && error.message.toLowerCase().includes("rol")) {
-      const fallback = await supabase
-        .from("profiles")
-        .select("id, nombre, matricula, carrera, semestre, grupo, role")
-        .eq("role", "tutor")
-        .order("nombre", { ascending: true });
-      data = fallback.data as typeof data;
-      error = fallback.error;
-    }
+    const { data, error } = await supabase.from("profiles").select("*");
 
     if (!error && Array.isArray(data)) {
-      if (isRealSession || data.length > 0) {
-        return data.map((p: Record<string, unknown>) => ({
-          id: String(p.id),
-          nombre: String(p.nombre || "Tutor TESH"),
-          matricula: p.matricula ? String(p.matricula) : undefined,
-          carrera: p.carrera ? String(p.carrera) : undefined,
-          semestre: p.semestre ? String(p.semestre) : undefined,
-          grupo: p.grupo ? String(p.grupo) : undefined,
-          rol: String(p.rol || p.role || "tutor"),
-        }));
+      const dbTutors = data
+        .filter((p: Record<string, unknown>) => {
+          const r = String(p.rol || p.role || "")
+            .trim()
+            .toLowerCase();
+          return r === "tutor" || r === "tutores";
+        })
+        .map(mapProfileRowToTutor)
+        .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+
+      if (isRealSession) {
+        return dbTutors;
+      }
+
+      if (dbTutors.length > 0) {
+        const localTutors = readLocal<TutorProfile>(DEMO_TUTORS_KEY, DEMO_TUTOR_PROFILES);
+        const seen = new Set(dbTutors.map((t) => t.id));
+        return [...dbTutors, ...localTutors.filter((t) => !seen.has(t.id))];
       }
     }
   } catch {
     // Fallback local solo en modo demo
   }
 
-  return isRealSession ? [] : DEMO_TUTOR_PROFILES;
+  return isRealSession ? [] : readLocal<TutorProfile>(DEMO_TUTORS_KEY, DEMO_TUTOR_PROFILES);
+}
+
+export interface CoordinadorProfilesDiagnostic {
+  profiles: TutorProfile[];
+  rlsBlockedSuspected: boolean;
+}
+
+/**
+ * Obtener todos los perfiles registrados en Supabase (con diagnóstico de RLS si solo devuelve 1 fila)
+ */
+export async function getCoordinadorProfilesDiagnostic(): Promise<CoordinadorProfilesDiagnostic> {
+  const isRealSession = await hasRealSupabaseSession();
+  try {
+    const { data, error } = await supabase.from("profiles").select("*");
+    if (!error && Array.isArray(data)) {
+      const profiles = data
+        .map(mapProfileRowToTutor)
+        .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+      return {
+        profiles,
+        rlsBlockedSuspected: isRealSession && profiles.length <= 1,
+      };
+    }
+  } catch {
+    // Ignorar error y devolver fallback abajo
+  }
+
+  return {
+    profiles: isRealSession ? [] : readLocal<TutorProfile>(DEMO_TUTORS_KEY, DEMO_TUTOR_PROFILES),
+    rlsBlockedSuspected: isRealSession,
+  };
+}
+
+/**
+ * Obtener todos los perfiles registrados en Supabase (para promover cuentas existentes a tutor)
+ */
+export async function getAllProfilesForCoordinador(): Promise<TutorProfile[]> {
+  const diag = await getCoordinadorProfilesDiagnostic();
+  return diag.profiles;
+}
+
+/**
+ * Crear una cuenta nueva de tutor (Auth + profiles rol='tutor') sin cerrar la sesión del Coordinador.
+ * Opcionalmente asigna su grupo/programa inicial (ej. 'PA' o grupo semestral).
+ */
+export async function createTutorAccount(input: {
+  nombre: string;
+  email: string;
+  password: string;
+  matricula?: string;
+  carrera?: string;
+  semestre?: string;
+  grupo?: string;
+  periodo?: string;
+}): Promise<{ ok: boolean; tutor?: TutorProfile; error?: string }> {
+  const isRealSession = await hasRealSupabaseSession();
+  const cleanNombre = input.nombre.trim();
+  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanPassword = input.password;
+  const cleanMatricula = (input.matricula || "").trim();
+  const cleanCarrera = (input.carrera || "").trim();
+  const cleanSemestre = (input.semestre || "1").trim();
+  const cleanGrupo = (input.grupo || "").trim();
+
+  if (!cleanNombre || !cleanEmail || cleanPassword.length < 8) {
+    return {
+      ok: false,
+      error:
+        "Nombre completo, correo válido y contraseña de al menos 8 caracteres son obligatorios.",
+    };
+  }
+
+  if (!isRealSession) {
+    const newTutor: TutorProfile = {
+      id: `demo-tutor-${Date.now().toString(36)}`,
+      nombre: cleanNombre,
+      email: cleanEmail,
+      matricula: cleanMatricula || `TUT-${Math.floor(10000 + Math.random() * 89999)}`,
+      carrera: cleanCarrera || undefined,
+      semestre: cleanGrupo ? cleanSemestre : undefined,
+      grupo: cleanGrupo || undefined,
+      rol: "tutor",
+    };
+    const existing = readLocal<TutorProfile>(DEMO_TUTORS_KEY, DEMO_TUTOR_PROFILES);
+    writeLocal(DEMO_TUTORS_KEY, [newTutor, ...existing]);
+
+    if (cleanCarrera && cleanGrupo) {
+      await assignTutorToGroup({
+        tutor_id: newTutor.id,
+        tutor_nombre: newTutor.nombre,
+        carrera: cleanCarrera,
+        semestre: cleanSemestre,
+        grupo: cleanGrupo,
+        periodo: input.periodo || "2026-2",
+      });
+    }
+    return { ok: true, tutor: newTutor };
+  }
+
+  try {
+    // Cliente efímero para registrar al nuevo tutor sin reemplazar la sesión actual del Coordinador
+    const ephemeralClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    });
+
+    const { data, error } = await ephemeralClient.auth.signUp({
+      email: cleanEmail,
+      password: cleanPassword,
+      options: {
+        data: {
+          nombre: cleanNombre,
+          matricula: cleanMatricula,
+          carrera: cleanCarrera,
+          semestre: cleanGrupo ? cleanSemestre : "",
+          grupo: cleanGrupo,
+          rol: "tutor",
+        },
+      },
+    });
+
+    if (error) {
+      let msg = error.message;
+      if (msg.toLowerCase().includes("already registered")) {
+        msg =
+          "Ese correo ya existe en Supabase. Usa la pestaña 'Convertir usuario existente' para asignarle rol de tutor.";
+      }
+      return { ok: false, error: msg };
+    }
+
+    const createdUid = data.user?.id;
+    if (!createdUid || !UUID_REGEX.test(createdUid)) {
+      return { ok: false, error: "Supabase no devolvió un ID válido para el nuevo tutor." };
+    }
+
+    const baseProfile: Record<string, unknown> = {
+      id: createdUid,
+      nombre: cleanNombre,
+      matricula: cleanMatricula || null,
+      carrera: cleanCarrera || null,
+      semestre: cleanGrupo ? parseSemestreInt(cleanSemestre) : null,
+      grupo: cleanGrupo || null,
+      rol: "tutor",
+    };
+
+    const profileClient = data.session ? ephemeralClient : supabase;
+    let { error: profErr } = await profileClient
+      .from("profiles")
+      .upsert(baseProfile, { onConflict: "id" });
+
+    if (profErr && profErr.message.toLowerCase().includes("rol")) {
+      const altProfile = { ...baseProfile, role: "tutor" };
+      delete altProfile.rol;
+      const retry = await profileClient.from("profiles").upsert(altProfile, { onConflict: "id" });
+      profErr = retry.error;
+    }
+
+    // Asegurar rol='tutor' incluso si el trigger de Auth insertó 'estudiante' por default
+    if (profErr || !data.session) {
+      await supabase.from("profiles").update({ rol: "tutor" }).eq("id", createdUid);
+    }
+
+    const tutor: TutorProfile = {
+      id: createdUid,
+      nombre: cleanNombre,
+      email: cleanEmail,
+      matricula: cleanMatricula || undefined,
+      carrera: cleanCarrera || undefined,
+      semestre: cleanGrupo ? cleanSemestre : undefined,
+      grupo: cleanGrupo || undefined,
+      rol: "tutor",
+    };
+
+    if (cleanCarrera && cleanGrupo) {
+      await assignTutorToGroup({
+        tutor_id: createdUid,
+        tutor_nombre: cleanNombre,
+        carrera: cleanCarrera,
+        semestre: cleanSemestre,
+        grupo: cleanGrupo,
+        periodo: input.periodo || "2026-2",
+      });
+    }
+
+    return { ok: true, tutor };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "No se pudo crear la cuenta de tutor.",
+    };
+  }
+}
+
+/**
+ * Promover una cuenta existente en `profiles` al rol 'tutor' y asignarle grupo opcionalmente
+ */
+export async function promoteUserToTutor(input: {
+  userId: string;
+  carrera?: string;
+  semestre?: string;
+  grupo?: string;
+  periodo?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const isRealSession = await hasRealSupabaseSession();
+  const cleanCarrera = (input.carrera || "").trim();
+  const cleanSemestre = (input.semestre || "1").trim();
+  const cleanGrupo = (input.grupo || "").trim();
+
+  if (!input.userId) {
+    return { ok: false, error: "Selecciona un usuario válido." };
+  }
+
+  if (isRealSession && UUID_REGEX.test(input.userId)) {
+    try {
+      const payload: Record<string, unknown> = { rol: "tutor" };
+      if (cleanCarrera) payload.carrera = cleanCarrera;
+      if (cleanGrupo) {
+        payload.grupo = cleanGrupo;
+        payload.semestre = parseSemestreInt(cleanSemestre);
+      }
+
+      let { data, error } = await supabase
+        .from("profiles")
+        .update(payload)
+        .eq("id", input.userId)
+        .select();
+
+      if (error && error.message.toLowerCase().includes("rol")) {
+        const altPayload = { ...payload, role: "tutor" };
+        delete altPayload.rol;
+        const retry = await supabase
+          .from("profiles")
+          .update(altPayload)
+          .eq("id", input.userId)
+          .select();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) {
+        return { ok: false, error: error.message };
+      }
+      if (!data || data.length === 0) {
+        return {
+          ok: false,
+          error:
+            "No se pudo actualizar el rol en profiles (verifica permisos RLS de actualización para Coordinador).",
+        };
+      }
+
+      if (cleanCarrera && cleanGrupo) {
+        const mapped = mapProfileRowToTutor(data[0] as Record<string, unknown>);
+        await assignTutorToGroup({
+          tutor_id: input.userId,
+          tutor_nombre: mapped.nombre,
+          carrera: cleanCarrera,
+          semestre: cleanSemestre,
+          grupo: cleanGrupo,
+          periodo: input.periodo || "2026-2",
+        });
+      }
+
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "No se pudo convertir el perfil a tutor.",
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 /**
@@ -466,7 +766,7 @@ export async function getAllTutorGroupAssignments(): Promise<TutorGrupoAssignmen
       .order("created_at", { ascending: false });
 
     if (!error && Array.isArray(data)) {
-      const profiles = await getTutorProfiles();
+      const profiles = await getAllProfilesForCoordinador();
       const profileMap = new Map(profiles.map((p) => [p.id, p.nombre]));
 
       const dbRows: TutorGrupoAssignment[] = data.map((row: Record<string, unknown>) => ({
@@ -478,7 +778,7 @@ export async function getAllTutorGroupAssignments(): Promise<TutorGrupoAssignmen
           "Tutor asignado",
         carrera: String(row.carrera || ""),
         grupo: String(row.grupo || ""),
-        semestre: String(row.semestre || ""),
+        semestre: String(row.semestre || "1"),
         periodo: row.periodo ? String(row.periodo) : "2026-2",
         activo: row.activo !== undefined ? Boolean(row.activo) : true,
         created_at: row.created_at ? String(row.created_at) : undefined,
@@ -528,7 +828,7 @@ export async function getTutorGroupAssignmentsByPeriod(
 }
 
 /**
- * Obtener grupos activos asignados a un tutor (tutores_grupo donde tutor_id = auth.uid() AND activo = true)
+ * Obtener grupos activos asignados a un tutor (tutores_grupo + respaldo directo de su perfil en `profiles`)
  */
 export async function getTutorGroupAssignments(
   tutorId: string,
@@ -541,24 +841,18 @@ export async function getTutorGroupAssignments(
     ? []
     : readLocal<TutorGrupoAssignment>(TUTORES_GRUPO_KEY, SEED_TUTORES_GRUPO);
 
+  let profileCarrera = fallbackUser?.carrera?.trim() || "";
+  let profileGrupo = fallbackUser?.grupo?.trim() || "";
+  let profileSemestre = fallbackUser?.semestre?.trim() || "";
+  let profileNombre = fallbackUser?.name?.trim() || "";
+
   if (UUID_REGEX.test(effectiveTutorId)) {
     try {
-      let { data, error } = await supabase
+      const { data, error } = await supabase
         .from("tutores_grupo")
         .select("*")
         .eq("tutor_id", effectiveTutorId)
-        .eq("activo", true)
         .order("created_at", { ascending: false });
-
-      if (error && error.message.toLowerCase().includes("activo")) {
-        const retry = await supabase
-          .from("tutores_grupo")
-          .select("*")
-          .eq("tutor_id", effectiveTutorId)
-          .order("created_at", { ascending: false });
-        data = retry.data;
-        error = retry.error;
-      }
 
       if (!error && Array.isArray(data)) {
         const rows = data
@@ -569,17 +863,53 @@ export async function getTutorGroupAssignments(
             tutor_nombre: row.tutor_nombre ? String(row.tutor_nombre) : fallbackUser?.name,
             carrera: String(row.carrera || ""),
             grupo: String(row.grupo || ""),
-            semestre: String(row.semestre || ""),
-            periodo: row.periodo ? String(row.periodo) : undefined,
+            semestre: String(row.semestre || "1"),
+            periodo: row.periodo ? String(row.periodo) : "2026-2",
             activo: row.activo !== undefined ? Boolean(row.activo) : true,
             created_at: row.created_at ? String(row.created_at) : undefined,
           }));
-        if (isRealSession || rows.length > 0) {
+
+        if (rows.length > 0) {
           return rows;
         }
       }
+
+      // Respaldo: leer carrera/grupo desde el propio perfil del tutor en `profiles`
+      const { data: profData } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("id", effectiveTutorId)
+        .maybeSingle();
+
+      if (profData) {
+        profileCarrera = String(profData.carrera || profileCarrera || "").trim();
+        profileGrupo = String(profData.grupo || profileGrupo || "").trim();
+        profileSemestre = String(profData.semestre || profileSemestre || "1").trim();
+        profileNombre = String(
+          profData.nombre || profData.full_name || profileNombre || "Tutor TESH",
+        ).trim();
+      }
     } catch {
-      if (isRealSession) return [];
+      // Continuar con respaldo de fallbackUser
+    }
+
+    if (profileCarrera || profileGrupo) {
+      return [
+        {
+          id: `profile-group-${effectiveTutorId}`,
+          tutor_id: effectiveTutorId,
+          tutor_nombre: profileNombre || fallbackUser?.name || "Tutor TESH",
+          carrera: profileCarrera || "Programa Académico",
+          grupo: profileGrupo || "General",
+          semestre: profileSemestre || "1",
+          periodo: "2026-2",
+          activo: true,
+        },
+      ];
+    }
+
+    if (isRealSession) {
+      return [];
     }
   }
 
@@ -1041,34 +1371,25 @@ export async function getAllStudentsForDirectivo(): Promise<TutorStudentItem[]> 
   const isRealSession = await hasRealSupabaseSession();
 
   try {
-    let { data, error } = await supabase
-      .from("profiles")
-      .select("id, nombre, matricula, carrera, grupo, semestre, rol")
-      .order("nombre", { ascending: true });
-
-    if (error && error.message.toLowerCase().includes("rol")) {
-      const retry = await supabase
-        .from("profiles")
-        .select("id, nombre, matricula, carrera, grupo, semestre, role")
-        .order("nombre", { ascending: true });
-      data = retry.data as typeof data;
-      error = retry.error;
-    }
+    const { data, error } = await supabase.from("profiles").select("*");
 
     if (!error && Array.isArray(data)) {
       const dbStudents: TutorStudentItem[] = data
         .filter((p: Record<string, unknown>) => {
-          const r = String(p.rol || p.role || "estudiante").toLowerCase();
-          return r === "estudiante" || r === "";
+          const r = String(p.rol || p.role || "estudiante")
+            .trim()
+            .toLowerCase();
+          return r === "estudiante" || r === "alumno" || r === "";
         })
         .map((p: Record<string, unknown>) => ({
           id: String(p.id),
-          nombre: String(p.nombre || "Estudiante TESH"),
+          nombre: String(p.nombre || p.full_name || p.name || p.email || "Estudiante TESH"),
           matricula: String(p.matricula || "Sin matrícula"),
-          carrera: String(p.carrera || "Ing. en Sistemas Computacionales"),
-          grupo: String(p.grupo || "101"),
+          carrera: String(p.carrera || "Sin asignar"),
+          grupo: String(p.grupo || "Sin asignar"),
           semestre: String(p.semestre || "1"),
-        }));
+        }))
+        .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
 
       if (isRealSession) {
         return dbStudents;
@@ -1113,17 +1434,25 @@ export async function updateStudentAcademicGroup(input: {
 
   if (UUID_REGEX.test(input.studentId)) {
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("profiles")
         .update({
           carrera: cleanCarrera,
-          semestre: cleanSemestre,
+          semestre: parseSemestreInt(cleanSemestre),
           grupo: cleanGrupo,
         })
-        .eq("id", input.studentId);
+        .eq("id", input.studentId)
+        .select();
 
       if (error) {
         return { ok: false, error: error.message };
+      }
+      if (!data || data.length === 0) {
+        return {
+          ok: false,
+          error:
+            "No se pudo actualizar el grupo del estudiante en profiles (verifica permisos RLS).",
+        };
       }
     } catch (err) {
       return {
@@ -1153,6 +1482,14 @@ export async function updateStudentAcademicGroup(input: {
 }
 
 /**
+ * Catálogo completo de estudiantes (únicamente campos académicos de `profiles`, sin datos clínicos)
+ * para permitir que el tutor canalice incluso si aún no tiene grupo asignado.
+ */
+export async function getAllStudentsForTutorCanalizacion(): Promise<TutorStudentItem[]> {
+  return getAllStudentsForDirectivo();
+}
+
+/**
  * Obtener estudiantes del grupo asignado al tutor consultando ÚNICAMENTE `profiles`
  * (por cumplimiento LFPDPPP, el tutor nunca consulta tablas clínicas ni resultados de tamizaje).
  */
@@ -1163,45 +1500,52 @@ export async function getGroupStudents(
 ): Promise<TutorStudentItem[]> {
   const isRealSession = await hasRealSupabaseSession();
   const targetSemestreNorm = normalizeSemestre(semestre);
+  const targetCareerNorm = normalizeCareerKey(carrera);
+  const targetGrupoNorm = normalizeText(grupo);
 
   try {
-    const profQuery = supabase
-      .from("profiles")
-      .select("id, nombre, matricula, carrera, grupo, semestre, rol")
-      .eq("carrera", carrera)
-      .eq("grupo", grupo)
-      .order("nombre", { ascending: true });
-
-    let { data: profData, error: profErr } = await profQuery;
-
-    if (profErr && profErr.message.toLowerCase().includes("rol")) {
-      const retry = await supabase
-        .from("profiles")
-        .select("id, nombre, matricula, carrera, grupo, semestre, role")
-        .eq("carrera", carrera)
-        .eq("grupo", grupo)
-        .order("nombre", { ascending: true });
-      profData = retry.data as typeof profData;
-      profErr = retry.error;
-    }
+    const { data: profData, error: profErr } = await supabase.from("profiles").select("*");
 
     if (!profErr && Array.isArray(profData)) {
       const students = profData
         .filter((p: Record<string, unknown>) => {
-          const r = String(p.rol || p.role || "estudiante").toLowerCase();
-          const isStudent = r === "estudiante" || r === "";
+          const r = String(p.rol || p.role || "estudiante")
+            .trim()
+            .toLowerCase();
+          const isStudent = r === "estudiante" || r === "alumno" || r === "";
           if (!isStudent) return false;
+
+          const pGrupoNorm = normalizeText(String(p.grupo || ""));
+          const pCareerNorm = normalizeCareerKey(String(p.carrera || ""));
+
+          const matchesGrupo =
+            targetGrupoNorm === "general"
+              ? true
+              : pGrupoNorm === targetGrupoNorm ||
+                (targetGrupoNorm === "pa" && pCareerNorm === "pa");
+
+          if (!matchesGrupo) return false;
+
+          const matchesCareer =
+            !targetCareerNorm ||
+            targetCareerNorm === "programa academico" ||
+            pCareerNorm === targetCareerNorm ||
+            (targetGrupoNorm === "pa" && pGrupoNorm === "pa");
+
+          if (!matchesCareer) return false;
+
           if (!targetSemestreNorm || !p.semestre) return true;
           return normalizeSemestre(String(p.semestre)) === targetSemestreNorm;
         })
         .map((p: Record<string, unknown>) => ({
           id: String(p.id),
-          nombre: String(p.nombre || "Estudiante TESH"),
+          nombre: String(p.nombre || p.full_name || p.name || p.email || "Estudiante TESH"),
           matricula: String(p.matricula || "Sin matrícula"),
           carrera: String(p.carrera || carrera),
           grupo: String(p.grupo || grupo),
-          semestre: String(p.semestre || semestre || ""),
-        }));
+          semestre: String(p.semestre || semestre || "1"),
+        }))
+        .sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
 
       if (isRealSession) {
         return students;
@@ -1223,8 +1567,8 @@ export async function getGroupStudents(
   const localStudents = readLocal<TutorStudentItem>(DEMO_STUDENTS_KEY, SEED_STUDENTS_DEMO);
   const matchingDemo = localStudents.filter(
     (s) =>
-      normalizeText(s.carrera) === normalizeText(carrera) &&
-      normalizeText(s.grupo) === normalizeText(grupo) &&
+      normalizeCareerKey(s.carrera) === targetCareerNorm &&
+      normalizeText(s.grupo) === targetGrupoNorm &&
       (!targetSemestreNorm || normalizeSemestre(s.semestre) === targetSemestreNorm),
   );
   if (matchingDemo.length > 0) {
@@ -1234,8 +1578,8 @@ export async function getGroupStudents(
   // Si es uno de los grupos demo ya poblados originalmente y quedó vacío tras mover alumnos, respetar lista vacía
   const isOriginallySeededGroup = SEED_STUDENTS_DEMO.some(
     (s) =>
-      normalizeText(s.carrera) === normalizeText(carrera) &&
-      normalizeText(s.grupo) === normalizeText(grupo) &&
+      normalizeCareerKey(s.carrera) === targetCareerNorm &&
+      normalizeText(s.grupo) === targetGrupoNorm &&
       (!targetSemestreNorm || normalizeSemestre(s.semestre) === targetSemestreNorm),
   );
   if (isOriginallySeededGroup) {
@@ -1283,44 +1627,76 @@ export async function findTutorForStudent(params: {
     }
   }
 
-  // 1. Buscar en Supabase tutores_grupo por carrera + grupo
-  if (carrera && grupo) {
-    try {
-      const { data, error } = await supabase
-        .from("tutores_grupo")
-        .select("tutor_id, carrera, grupo")
-        .eq("carrera", carrera)
-        .eq("grupo", grupo)
-        .limit(1)
-        .maybeSingle();
+  const targetCareerNorm = normalizeCareerKey(carrera);
+  const targetGrupoNorm = normalizeText(grupo);
 
-      if (!error && data?.tutor_id) {
+  // 1. Buscar en tutores_grupo de Supabase (comparación flexible sin fallar por acentos/prefijos)
+  try {
+    const { data, error } = await supabase
+      .from("tutores_grupo")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (!error && Array.isArray(data)) {
+      const activeRows = data.filter((r: Record<string, unknown>) => r.activo !== false);
+
+      const exactMatch = activeRows.find(
+        (r: Record<string, unknown>) =>
+          targetCareerNorm &&
+          targetGrupoNorm &&
+          normalizeCareerKey(String(r.carrera || "")) === targetCareerNorm &&
+          normalizeText(String(r.grupo || "")) === targetGrupoNorm,
+      );
+      if (exactMatch?.tutor_id) {
         return {
-          tutor_id: String(data.tutor_id),
-          carrera: String(data.carrera || carrera),
-          grupo: String(data.grupo || grupo),
+          tutor_id: String(exactMatch.tutor_id),
+          carrera: String(exactMatch.carrera || carrera),
+          grupo: String(exactMatch.grupo || grupo),
         };
       }
-    } catch {
-      // Fallback
+
+      const grupoMatch = activeRows.find(
+        (r: Record<string, unknown>) =>
+          targetGrupoNorm && normalizeText(String(r.grupo || "")) === targetGrupoNorm,
+      );
+      if (grupoMatch?.tutor_id) {
+        return {
+          tutor_id: String(grupoMatch.tutor_id),
+          carrera: String(grupoMatch.carrera || carrera),
+          grupo: String(grupoMatch.grupo || grupo),
+        };
+      }
+
+      const careerMatch = activeRows.find(
+        (r: Record<string, unknown>) =>
+          targetCareerNorm && normalizeCareerKey(String(r.carrera || "")) === targetCareerNorm,
+      );
+      if (careerMatch?.tutor_id) {
+        return {
+          tutor_id: String(careerMatch.tutor_id),
+          carrera: String(careerMatch.carrera || carrera),
+          grupo: String(careerMatch.grupo || grupo),
+        };
+      }
     }
+  } catch {
+    // Fallback
   }
 
-  // 2. Fallback en tutores_grupo por carrera únicamente
-  if (carrera) {
+  // 2. Respaldo: buscar tutor directamente en `profiles` con misma carrera/grupo
+  if (targetCareerNorm || targetGrupoNorm) {
     try {
-      const { data, error } = await supabase
-        .from("tutores_grupo")
-        .select("tutor_id, carrera, grupo")
-        .eq("carrera", carrera)
-        .limit(1)
-        .maybeSingle();
-
-      if (!error && data?.tutor_id) {
+      const tutors = await getTutorProfiles();
+      const profMatch = tutors.find(
+        (t) =>
+          (!targetCareerNorm || normalizeCareerKey(t.carrera) === targetCareerNorm) &&
+          (!targetGrupoNorm || normalizeText(t.grupo) === targetGrupoNorm),
+      );
+      if (profMatch) {
         return {
-          tutor_id: String(data.tutor_id),
-          carrera: String(data.carrera || carrera),
-          grupo: String(data.grupo || grupo),
+          tutor_id: profMatch.id,
+          carrera: profMatch.carrera || carrera,
+          grupo: profMatch.grupo || grupo,
         };
       }
     } catch {
@@ -1336,8 +1712,8 @@ export async function findTutorForStudent(params: {
   const local = readLocal<TutorGrupoAssignment>(TUTORES_GRUPO_KEY, SEED_TUTORES_GRUPO);
   const byCarreraGrupo = local.find(
     (t) =>
-      (!carrera || normalizeText(t.carrera) === normalizeText(carrera)) &&
-      (!grupo || normalizeText(t.grupo) === normalizeText(grupo)),
+      (!targetCareerNorm || normalizeCareerKey(t.carrera) === targetCareerNorm) &&
+      (!targetGrupoNorm || normalizeText(t.grupo) === targetGrupoNorm),
   );
   if (byCarreraGrupo) {
     return {
@@ -1348,7 +1724,7 @@ export async function findTutorForStudent(params: {
   }
 
   const byCarrera = local.find(
-    (t) => carrera && normalizeText(t.carrera) === normalizeText(carrera),
+    (t) => targetCareerNorm && normalizeCareerKey(t.carrera) === targetCareerNorm,
   );
   if (byCarrera) {
     return {
@@ -1358,7 +1734,6 @@ export async function findTutorForStudent(params: {
     };
   }
 
-  // Fallback seguro para demo estudiante Dess (grupo 501, Sistemas)
   if (!params.estudianteId || params.estudianteId.startsWith("demo-")) {
     return {
       tutor_id: "demo-tutor-carlos",
@@ -1426,27 +1801,26 @@ export async function createCanalizacion(input: {
 
   if (UUID_REGEX.test(effectiveTutorId) && UUID_REGEX.test(input.estudiante_id)) {
     try {
-      const fullPayload: Record<string, unknown> = {
-        tutor_id: effectiveTutorId,
+      const livePayload: Record<string, unknown> = {
         estudiante_id: input.estudiante_id,
+        origen: effectiveTutorId,
+        canal: "tutoria",
+        rol_canalizador: "tutor",
         motivo: motivoClean,
         prioridad: input.prioridad,
         estado: "pendiente",
       };
-      if (input.folio) fullPayload.folio = input.folio;
-      if (input.carrera) fullPayload.carrera = input.carrera;
-      if (input.grupo) fullPayload.grupo = input.grupo;
-      if (input.semestre) fullPayload.semestre = input.semestre;
+      if (input.folio) livePayload.folio_tamizaje = input.folio;
 
       let { data, error } = await supabase
         .from("canalizaciones")
-        .insert(fullPayload)
+        .insert(livePayload)
         .select()
         .single();
 
-      // Reintento mínimo si la tabla solo define columnas base
+      // Reintento por compatibilidad si un entorno alterno usa tutor_id
       if (error && error.message.toLowerCase().includes("column")) {
-        const minimal = await supabase
+        const legacyRetry = await supabase
           .from("canalizaciones")
           .insert({
             tutor_id: effectiveTutorId,
@@ -1457,8 +1831,8 @@ export async function createCanalizacion(input: {
           })
           .select()
           .single();
-        data = minimal.data;
-        error = minimal.error;
+        data = legacyRetry.data;
+        error = legacyRetry.error;
       }
 
       if (error) {
@@ -1467,7 +1841,9 @@ export async function createCanalizacion(input: {
 
       if (data) {
         newRecord.id = String(data.id);
-        if (data.created_at) newRecord.created_at = String(data.created_at);
+        if (data.fecha || data.created_at) {
+          newRecord.created_at = String(data.fecha || data.created_at);
+        }
       }
     } catch (err) {
       return {
@@ -1546,13 +1922,10 @@ export async function getCanalizaciones(filtros?: {
   const isRealSession = await hasRealSupabaseSession();
 
   try {
-    let query = supabase
-      .from("canalizaciones")
-      .select("*")
-      .order("created_at", { ascending: false });
+    let query = supabase.from("canalizaciones").select("*");
 
     if (filtros?.tutorId && UUID_REGEX.test(filtros.tutorId)) {
-      query = query.eq("tutor_id", filtros.tutorId);
+      query = query.eq("origen", filtros.tutorId);
     }
     if (filtros?.estado) {
       query = query.eq("estado", filtros.estado);
@@ -1564,14 +1937,18 @@ export async function getCanalizaciones(filtros?: {
       if (data.length === 0) {
         if (isRealSession) return [];
       } else {
-        // Enriquecer nombres si es posible desde profiles
+        // Enriquecer nombres y datos académicos desde profiles
         const ids = Array.from(
           new Set(
             data
               .flatMap((r: Record<string, unknown>) => [
-                r.tutor_id ? String(r.tutor_id) : "",
+                r.origen ? String(r.origen) : r.tutor_id ? String(r.tutor_id) : "",
                 r.estudiante_id ? String(r.estudiante_id) : "",
-                r.psicologo_id ? String(r.psicologo_id) : "",
+                r.psicologo_asignado
+                  ? String(r.psicologo_asignado)
+                  : r.psicologo_id
+                    ? String(r.psicologo_id)
+                    : "",
               ])
               .filter((id) => UUID_REGEX.test(id)),
           ),
@@ -1590,19 +1967,23 @@ export async function getCanalizaciones(filtros?: {
 
         if (ids.length > 0) {
           try {
-            const { data: profs } = await supabase
-              .from("profiles")
-              .select("id, nombre, matricula, carrera, grupo, semestre")
-              .in("id", ids);
+            const { data: profs } = await supabase.from("profiles").select("*").in("id", ids);
 
             if (Array.isArray(profs)) {
               profs.forEach((p: Record<string, unknown>) => {
+                const resolvedName =
+                  p.nombre || p.full_name || p.name || p.email
+                    ? String(p.nombre || p.full_name || p.name || p.email)
+                    : undefined;
                 profileMap.set(String(p.id), {
-                  nombre: p.nombre ? String(p.nombre) : undefined,
+                  nombre: resolvedName,
                   matricula: p.matricula ? String(p.matricula) : undefined,
                   carrera: p.carrera ? String(p.carrera) : undefined,
                   grupo: p.grupo ? String(p.grupo) : undefined,
-                  semestre: p.semestre ? String(p.semestre) : undefined,
+                  semestre:
+                    p.semestre !== undefined && p.semestre !== null
+                      ? String(p.semestre)
+                      : undefined,
                 });
               });
             }
@@ -1611,54 +1992,69 @@ export async function getCanalizaciones(filtros?: {
           }
         }
 
-        const mapped: CanalizacionRecord[] = data.map((row: Record<string, unknown>) => {
-          const tId = String(row.tutor_id || "");
-          const eId = String(row.estudiante_id || "");
-          const pId = row.psicologo_id ? String(row.psicologo_id) : null;
-          const tProf = profileMap.get(tId);
-          const eProf = profileMap.get(eId);
-          const pProf = pId ? profileMap.get(pId) : undefined;
+        const mapped: CanalizacionRecord[] = data
+          .map((row: Record<string, unknown>) => {
+            const tId = String(row.origen || row.tutor_id || "");
+            const eId = String(row.estudiante_id || "");
+            const pId = row.psicologo_asignado
+              ? String(row.psicologo_asignado)
+              : row.psicologo_id
+                ? String(row.psicologo_id)
+                : null;
+            const tProf = profileMap.get(tId);
+            const eProf = profileMap.get(eId);
+            const pProf = pId ? profileMap.get(pId) : undefined;
 
-          return {
-            id: String(row.id),
-            tutor_id: tId,
-            tutor_nombre:
-              (row.tutor_nombre ? String(row.tutor_nombre) : undefined) ||
-              tProf?.nombre ||
-              "Tutor TESH",
-            psicologo_id: pId,
-            psicologo_nombre:
-              (row.psicologo_nombre ? String(row.psicologo_nombre) : undefined) ||
-              pProf?.nombre ||
-              undefined,
-            estudiante_id: eId,
-            estudiante_nombre:
-              (row.estudiante_nombre ? String(row.estudiante_nombre) : undefined) ||
-              eProf?.nombre ||
-              "Estudiante TESH",
-            estudiante_iniciales: buildInitials(
-              (row.estudiante_nombre ? String(row.estudiante_nombre) : undefined) || eProf?.nombre,
-            ),
-            folio: filtros?.tutorId
-              ? null
-              : row.folio
-                ? String(row.folio)
-                : eProf?.matricula || null,
-            carrera: (row.carrera ? String(row.carrera) : undefined) || eProf?.carrera,
-            grupo: (row.grupo ? String(row.grupo) : undefined) || eProf?.grupo,
-            semestre: (row.semestre ? String(row.semestre) : undefined) || eProf?.semestre,
-            motivo: String(row.motivo || ""),
-            prioridad: (row.prioridad as CanalizacionPrioridad) || "normal",
-            estado: (row.estado as CanalizacionEstado) || "pendiente",
-            motivo_rechazo: row.motivo_rechazo
-              ? String(row.motivo_rechazo)
-              : row.observaciones
-                ? String(row.observaciones)
-                : null,
-            created_at: String(row.created_at || new Date().toISOString()),
-            updated_at: row.updated_at ? String(row.updated_at) : undefined,
-          };
-        });
+            return {
+              id: String(row.id),
+              tutor_id: tId,
+              tutor_nombre:
+                (row.tutor_nombre ? String(row.tutor_nombre) : undefined) ||
+                tProf?.nombre ||
+                "Tutor TESH",
+              psicologo_id: pId,
+              psicologo_nombre:
+                (row.psicologo_nombre ? String(row.psicologo_nombre) : undefined) ||
+                pProf?.nombre ||
+                undefined,
+              estudiante_id: eId,
+              estudiante_nombre:
+                (row.estudiante_nombre ? String(row.estudiante_nombre) : undefined) ||
+                eProf?.nombre ||
+                "Estudiante TESH",
+              estudiante_iniciales: buildInitials(
+                (row.estudiante_nombre ? String(row.estudiante_nombre) : undefined) ||
+                  eProf?.nombre,
+              ),
+              folio: filtros?.tutorId
+                ? null
+                : row.folio_tamizaje
+                  ? String(row.folio_tamizaje)
+                  : row.folio
+                    ? String(row.folio)
+                    : eProf?.matricula || null,
+              carrera: (row.carrera ? String(row.carrera) : undefined) || eProf?.carrera,
+              grupo: (row.grupo ? String(row.grupo) : undefined) || eProf?.grupo,
+              semestre: (row.semestre ? String(row.semestre) : undefined) || eProf?.semestre,
+              motivo: String(row.motivo || ""),
+              prioridad: (row.prioridad as CanalizacionPrioridad) || "normal",
+              estado: (row.estado as CanalizacionEstado) || "pendiente",
+              motivo_rechazo: row.notas
+                ? String(row.notas)
+                : row.motivo_rechazo
+                  ? String(row.motivo_rechazo)
+                  : row.observaciones
+                    ? String(row.observaciones)
+                    : null,
+              created_at: String(row.fecha || row.created_at || new Date().toISOString()),
+              updated_at: row.fecha_resolucion
+                ? String(row.fecha_resolucion)
+                : row.updated_at
+                  ? String(row.updated_at)
+                  : undefined,
+            };
+          })
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
         if (isRealSession) {
           return mapped;
@@ -1724,34 +2120,24 @@ export async function updateCanalizacionEstado(input: {
         estado: input.estado,
       };
       if (effectivePsicologoId) {
-        payload.psicologo_id = effectivePsicologoId;
+        payload.psicologo_asignado = effectivePsicologoId;
       }
       if (input.motivo_rechazo) {
-        payload.motivo_rechazo = input.motivo_rechazo;
+        payload.notas = input.motivo_rechazo;
+      }
+      if (input.estado === "completada" || input.estado === "rechazada") {
+        payload.fecha_resolucion = new Date().toISOString();
       }
 
       let { error } = await supabase.from("canalizaciones").update(payload).eq("id", input.id);
 
-      // Si el esquema usa 'observaciones' o no tiene 'motivo_rechazo'
-      if (error && error.message.toLowerCase().includes("motivo_rechazo")) {
-        const retryPayload: Record<string, unknown> = {
-          estado: input.estado,
-        };
-        if (effectivePsicologoId) retryPayload.psicologo_id = effectivePsicologoId;
-        if (input.motivo_rechazo) retryPayload.observaciones = input.motivo_rechazo;
-
-        const retry = await supabase.from("canalizaciones").update(retryPayload).eq("id", input.id);
-        error = retry.error;
-
-        if (error && error.message.toLowerCase().includes("observaciones")) {
-          const minimalPayload: Record<string, unknown> = { estado: input.estado };
-          if (effectivePsicologoId) minimalPayload.psicologo_id = effectivePsicologoId;
-          const minimal = await supabase
-            .from("canalizaciones")
-            .update(minimalPayload)
-            .eq("id", input.id);
-          error = minimal.error;
-        }
+      // Respaldo solo si alguna columna difiere
+      if (error && error.message.toLowerCase().includes("column")) {
+        const minimal = await supabase
+          .from("canalizaciones")
+          .update({ estado: input.estado })
+          .eq("id", input.id);
+        error = minimal.error;
       }
 
       if (error) {
@@ -2019,25 +2405,34 @@ export async function getStudentPendingCanalizaciones(
         .from("canalizaciones")
         .select("*")
         .eq("estudiante_id", effectiveStudentId)
-        .eq("estado", "pendiente")
-        .order("created_at", { ascending: false });
+        .eq("estado", "pendiente");
 
       if (!error && Array.isArray(data)) {
-        const dbRecords: CanalizacionRecord[] = data.map((row: Record<string, unknown>) => ({
-          id: String(row.id),
-          tutor_id: String(row.tutor_id || ""),
-          tutor_nombre: row.tutor_nombre ? String(row.tutor_nombre) : "Área de Tutorías",
-          psicologo_id: row.psicologo_id ? String(row.psicologo_id) : null,
-          estudiante_id: String(row.estudiante_id || effectiveStudentId),
-          folio: row.folio ? String(row.folio) : null,
-          carrera: row.carrera ? String(row.carrera) : undefined,
-          grupo: row.grupo ? String(row.grupo) : undefined,
-          semestre: row.semestre ? String(row.semestre) : undefined,
-          motivo: String(row.motivo || ""),
-          prioridad: (row.prioridad as CanalizacionPrioridad) || "normal",
-          estado: (row.estado as CanalizacionEstado) || "pendiente",
-          created_at: String(row.created_at || new Date().toISOString()),
-        }));
+        const dbRecords: CanalizacionRecord[] = data
+          .map((row: Record<string, unknown>) => ({
+            id: String(row.id),
+            tutor_id: String(row.origen || row.tutor_id || ""),
+            tutor_nombre: row.tutor_nombre ? String(row.tutor_nombre) : "Área de Tutorías",
+            psicologo_id: row.psicologo_asignado
+              ? String(row.psicologo_asignado)
+              : row.psicologo_id
+                ? String(row.psicologo_id)
+                : null,
+            estudiante_id: String(row.estudiante_id || effectiveStudentId),
+            folio: row.folio_tamizaje
+              ? String(row.folio_tamizaje)
+              : row.folio
+                ? String(row.folio)
+                : null,
+            carrera: row.carrera ? String(row.carrera) : undefined,
+            grupo: row.grupo ? String(row.grupo) : undefined,
+            semestre: row.semestre ? String(row.semestre) : undefined,
+            motivo: String(row.motivo || ""),
+            prioridad: (row.prioridad as CanalizacionPrioridad) || "normal",
+            estado: (row.estado as CanalizacionEstado) || "pendiente",
+            created_at: String(row.fecha || row.created_at || new Date().toISOString()),
+          }))
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
         if (isRealSession) {
           return dbRecords;

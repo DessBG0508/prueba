@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRightLeft,
   CalendarRange,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   Save,
   Search,
   UserCheck,
+  UserPlus,
   Users,
 } from "lucide-react";
 import { format } from "date-fns";
@@ -39,12 +41,16 @@ import {
 import {
   TESH_PERIODOS_SUGERIDOS,
   TESH_TUTORIAS_CARRERAS,
+  assignTutorToGroup,
   copyTutorAssignmentsFromPreviousPeriod,
+  createTutorAccount,
   getAllStudentsForDirectivo,
   getAllTutorGroupAssignments,
   getCanalizaciones,
+  getCoordinadorProfilesDiagnostic,
   getPreviousPeriodo,
   getTutorProfiles,
+  promoteUserToTutor,
   saveBulkTutorAssignments,
   updateStudentAcademicGroup,
   updateTutorAssignment,
@@ -119,9 +125,12 @@ export function TutoresAsignacionPanel({
   };
 
   const [tutores, setTutores] = useState<TutorProfile[]>([]);
+  const [allProfiles, setAllProfiles] = useState<TutorProfile[]>([]);
   const [allAsignaciones, setAllAsignaciones] = useState<TutorGrupoAssignment[]>([]);
   const [canalizaciones, setCanalizaciones] = useState<CanalizacionRecord[]>([]);
   const [estudiantes, setEstudiantes] = useState<TutorStudentItem[]>([]);
+  const [rlsBlockedSuspected, setRlsBlockedSuspected] = useState(false);
+  const [isSyncingFromProfiles, setIsSyncingFromProfiles] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
   // Selector de periodo académico
@@ -141,6 +150,30 @@ export function TutoresAsignacionPanel({
   const [extraGroups, setExtraGroups] = useState<GridRowItem[]>([]);
   const [isSavingBulk, setIsSavingBulk] = useState(false);
 
+  // Modal Agregar / Promover Tutor
+  const [showAddTutorModal, setShowAddTutorModal] = useState(false);
+  const [addTutorMode, setAddTutorMode] = useState<"create" | "promote">("create");
+  const [newTutorNombre, setNewTutorNombre] = useState("");
+  const [newTutorEmail, setNewTutorEmail] = useState("");
+  const [newTutorPassword, setNewTutorPassword] = useState("");
+  const [newTutorMatricula, setNewTutorMatricula] = useState("");
+  const [promoteUserId, setPromoteUserId] = useState("");
+  const [tutorAssignInitialGroup, setTutorAssignInitialGroup] = useState(true);
+  const [newTutorCarrera, setNewTutorCarrera] = useState<string>("PA");
+  const [newTutorCustomCarrera, setNewTutorCustomCarrera] = useState("");
+  const [newTutorSemestre, setNewTutorSemestre] = useState<string>("1");
+  const [newTutorGrupo, setNewTutorGrupo] = useState<string>("PA");
+  const [isSavingTutor, setIsSavingTutor] = useState(false);
+
+  // Modal Asignación Rápida (incluyendo PA o grupos personalizados)
+  const [showQuickAssignModal, setShowQuickAssignModal] = useState(false);
+  const [quickTutorId, setQuickTutorId] = useState("");
+  const [quickCarrera, setQuickCarrera] = useState<string>("PA");
+  const [quickCustomCarrera, setQuickCustomCarrera] = useState("");
+  const [quickSemestre, setQuickSemestre] = useState<string>("1");
+  const [quickGrupo, setQuickGrupo] = useState<string>("PA");
+  const [isSavingQuickAssign, setIsSavingQuickAssign] = useState(false);
+
   // Gestión de estudiantes que recursan
   const [studentSearch, setStudentSearch] = useState("");
   const [studentCareerFilter, setStudentCareerFilter] = useState<string>("all");
@@ -153,18 +186,21 @@ export function TutoresAsignacionPanel({
   const loadAll = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [profiles, groupAssignments, allCanalizaciones, studentsList] = await Promise.all([
-        getTutorProfiles(),
-        getAllTutorGroupAssignments(),
-        getCanalizaciones(),
-        getAllStudentsForDirectivo(),
-      ]);
+      const [profiles, profDiag, groupAssignments, allCanalizaciones, studentsList] =
+        await Promise.all([
+          getTutorProfiles(),
+          getCoordinadorProfilesDiagnostic(),
+          getAllTutorGroupAssignments(),
+          getCanalizaciones(),
+          getAllStudentsForDirectivo(),
+        ]);
       setTutores(profiles);
+      setAllProfiles(profDiag.profiles);
+      setRlsBlockedSuspected(profDiag.rlsBlockedSuspected);
       setAllAsignaciones(groupAssignments);
       setCanalizaciones(allCanalizaciones);
       setEstudiantes(studentsList);
-    } catch (err) {
-      console.error("Error cargando tutores, periodos y estudiantes:", err);
+    } catch {
       toast.error("No se pudieron cargar los datos de tutorías.");
     } finally {
       setIsLoading(false);
@@ -214,12 +250,40 @@ export function TutoresAsignacionPanel({
     return allAsignaciones.some((a) => (a.periodo || "2026-2") === previousPeriodo);
   }, [allAsignaciones, previousPeriodo]);
 
-  // Sincronizar selecciones de la grilla con asignaciones activas del periodo elegido
+  // Carreras dinámicas: 7 oficiales + cualquier programa/carrera real en BD (ej. PA)
+  const dynamicCareers = useMemo(() => {
+    const set = new Set<string>([...TESH_TUTORIAS_CARRERAS]);
+    allAsignaciones.forEach((a) => {
+      if (a.carrera && a.carrera !== "Sin asignar") set.add(a.carrera.trim());
+    });
+    estudiantes.forEach((e) => {
+      if (e.carrera && e.carrera !== "Sin asignar") set.add(e.carrera.trim());
+    });
+    tutores.forEach((t) => {
+      if (t.carrera && t.carrera !== "Sin asignar") set.add(t.carrera.trim());
+    });
+    return Array.from(set);
+  }, [allAsignaciones, estudiantes, tutores]);
+
+  const promotableProfiles = useMemo(
+    () =>
+      allProfiles.filter(
+        (p) => (p.rol || "").toLowerCase() !== "tutor" && (p.rol || "").toLowerCase() !== "tutores",
+      ),
+    [allProfiles],
+  );
+
+  // Sincronizar selecciones de la grilla con asignaciones activas del periodo elegido + grupos reales de estudiantes/tutores
   const syncGridWithSelectedPeriod = useCallback(
-    (sourceAssignments: TutorGrupoAssignment[]) => {
+    (
+      sourceAssignments: TutorGrupoAssignment[],
+      studentRows: TutorStudentItem[],
+      tutorRows: TutorProfile[],
+    ) => {
       const nextSelections: Record<string, string> = {};
       const extras: GridRowItem[] = [];
       const standardSet = new Set<string>();
+      const seenExtraKeys = new Set<string>();
 
       for (const career of TESH_TUTORIAS_CARRERAS) {
         for (const sem of SEMESTRES) {
@@ -233,17 +297,62 @@ export function TutoresAsignacionPanel({
       sourceAssignments
         .filter((a) => a.activo !== false)
         .forEach((a) => {
-          const k = makeGridKey(a.carrera, a.semestre, a.grupo);
+          const semClean = String(a.semestre || "1").replace(/\D/g, "") || "1";
+          const k = makeGridKey(a.carrera, semClean, a.grupo);
           nextSelections[k] = a.tutor_id;
-          if (!standardSet.has(k)) {
+          if (!standardSet.has(k) && !seenExtraKeys.has(k)) {
+            seenExtraKeys.add(k);
             extras.push({
               key: k,
               carrera: a.carrera,
-              semestre: a.semestre,
+              semestre: semClean,
               grupo: a.grupo,
             });
           }
         });
+
+      // Prellenar celdas sin asignar cuando el perfil del tutor ya indica carrera, semestre y grupo
+      tutorRows.forEach((t) => {
+        if (!t.carrera || t.carrera === "Sin asignar" || !t.grupo || t.grupo === "Sin asignar") {
+          return;
+        }
+        const semClean = String(t.semestre || "1").replace(/\D/g, "") || "1";
+        const k = makeGridKey(t.carrera, semClean, t.grupo);
+        if (!nextSelections[k]) {
+          nextSelections[k] = t.id;
+        }
+        if (!standardSet.has(k) && !seenExtraKeys.has(k)) {
+          seenExtraKeys.add(k);
+          extras.push({
+            key: k,
+            carrera: t.carrera,
+            semestre: semClean,
+            grupo: t.grupo,
+          });
+        }
+      });
+
+      studentRows.forEach((st) => {
+        if (
+          !st.carrera ||
+          st.carrera === "Sin asignar" ||
+          !st.grupo ||
+          st.grupo === "Sin asignar"
+        ) {
+          return;
+        }
+        const semClean = String(st.semestre || "1").replace(/\D/g, "") || "1";
+        const k = makeGridKey(st.carrera, semClean, st.grupo);
+        if (!standardSet.has(k) && !seenExtraKeys.has(k)) {
+          seenExtraKeys.add(k);
+          extras.push({
+            key: k,
+            carrera: st.carrera,
+            semestre: semClean,
+            grupo: st.grupo,
+          });
+        }
+      });
 
       setGridSelections(nextSelections);
       setExtraGroups(extras);
@@ -252,10 +361,10 @@ export function TutoresAsignacionPanel({
   );
 
   useEffect(() => {
-    syncGridWithSelectedPeriod(periodAssignments);
-  }, [selectedPeriodo, periodAssignments, syncGridWithSelectedPeriod]);
+    syncGridWithSelectedPeriod(periodAssignments, estudiantes, tutores);
+  }, [selectedPeriodo, periodAssignments, estudiantes, tutores, syncGridWithSelectedPeriod]);
 
-  // Filas base de la grilla (7 carreras × 9 semestres × 1-3 grupos) + extras del periodo
+  // Filas base de la grilla (7 carreras × 9 semestres × 1-3 grupos) + extras reales (PA, etc.)
   const allGridRows = useMemo<GridRowItem[]>(() => {
     const rows: GridRowItem[] = [];
     const seenKeys = new Set<string>();
@@ -480,6 +589,184 @@ export function TutoresAsignacionPanel({
     };
   }, [canalizaciones]);
 
+  const handleOpenAddTutor = () => {
+    setAddTutorMode("create");
+    setNewTutorNombre("");
+    setNewTutorEmail("");
+    setNewTutorPassword("");
+    setNewTutorMatricula("");
+    setPromoteUserId(promotableProfiles[0]?.id || "");
+    setTutorAssignInitialGroup(true);
+    setNewTutorCarrera("PA");
+    setNewTutorCustomCarrera("");
+    setNewTutorSemestre("1");
+    setNewTutorGrupo("PA");
+    setShowAddTutorModal(true);
+  };
+
+  const handleSubmitAddTutor = async () => {
+    const resolvedCarrera =
+      newTutorCarrera === "__custom__" ? newTutorCustomCarrera.trim() : newTutorCarrera;
+    const resolvedGrupo = newTutorGrupo.trim();
+
+    if (tutorAssignInitialGroup && (!resolvedCarrera || !resolvedGrupo)) {
+      toast.error("Indica la carrera/programa y el grupo inicial, o desmarca la casilla.");
+      return;
+    }
+
+    setIsSavingTutor(true);
+    try {
+      if (addTutorMode === "create") {
+        const res = await createTutorAccount({
+          nombre: newTutorNombre,
+          email: newTutorEmail,
+          password: newTutorPassword,
+          matricula: newTutorMatricula,
+          carrera: tutorAssignInitialGroup ? resolvedCarrera : undefined,
+          semestre: tutorAssignInitialGroup ? newTutorSemestre : undefined,
+          grupo: tutorAssignInitialGroup ? resolvedGrupo : undefined,
+          periodo: selectedPeriodo,
+        });
+
+        if (!res.ok) {
+          toast.error(res.error || "No se pudo crear el tutor.");
+          return;
+        }
+        toast.success(`Tutor ${res.tutor?.nombre || newTutorNombre} registrado correctamente.`);
+      } else {
+        if (!promoteUserId) {
+          toast.error("Selecciona un usuario registrado para convertirlo en tutor.");
+          return;
+        }
+        const res = await promoteUserToTutor({
+          userId: promoteUserId,
+          carrera: tutorAssignInitialGroup ? resolvedCarrera : undefined,
+          semestre: tutorAssignInitialGroup ? newTutorSemestre : undefined,
+          grupo: tutorAssignInitialGroup ? resolvedGrupo : undefined,
+          periodo: selectedPeriodo,
+        });
+
+        if (!res.ok) {
+          toast.error(res.error || "No se pudo convertir el usuario a tutor.");
+          return;
+        }
+        toast.success("Usuario promovido a rol de tutor correctamente.");
+      }
+
+      setShowAddTutorModal(false);
+      await loadAll();
+    } finally {
+      setIsSavingTutor(false);
+    }
+  };
+
+  const handleOpenQuickAssign = () => {
+    setQuickTutorId(tutores[0]?.id || "");
+    setQuickCarrera("PA");
+    setQuickCustomCarrera("");
+    setQuickSemestre("1");
+    setQuickGrupo("PA");
+    setShowQuickAssignModal(true);
+  };
+
+  const handleSubmitQuickAssign = async () => {
+    const resolvedCarrera =
+      quickCarrera === "__custom__" ? quickCustomCarrera.trim() : quickCarrera;
+    const tutor = tutores.find((t) => t.id === quickTutorId);
+
+    if (!quickTutorId || !resolvedCarrera || !quickGrupo.trim()) {
+      toast.error("Selecciona tutor, carrera o programa y grupo.");
+      return;
+    }
+
+    setIsSavingQuickAssign(true);
+    try {
+      const res = await assignTutorToGroup({
+        tutor_id: quickTutorId,
+        tutor_nombre: tutor?.nombre,
+        carrera: resolvedCarrera,
+        semestre: quickSemestre || "1",
+        grupo: quickGrupo.trim(),
+        periodo: selectedPeriodo,
+      });
+
+      if (!res.ok) {
+        toast.error(res.error || "No se pudo asignar el grupo al tutor.");
+        return;
+      }
+
+      toast.success(
+        `${tutor?.nombre || "Tutor"} asignado a ${resolvedCarrera} · Grupo ${quickGrupo.trim()}.`,
+      );
+      setShowQuickAssignModal(false);
+      await loadAll();
+    } finally {
+      setIsSavingQuickAssign(false);
+    }
+  };
+
+  const hasProfileBasedTutors = useMemo(
+    () =>
+      tutores.some(
+        (t) => t.carrera && t.carrera !== "Sin asignar" && t.grupo && t.grupo !== "Sin asignar",
+      ),
+    [tutores],
+  );
+
+  const handleSyncTutorsFromProfiles = async () => {
+    const candidates = tutores.filter(
+      (t) => t.carrera && t.carrera !== "Sin asignar" && t.grupo && t.grupo !== "Sin asignar",
+    );
+    if (candidates.length === 0) {
+      toast.info("Ningún tutor visible tiene carrera y grupo configurados en su perfil.");
+      return;
+    }
+
+    setIsSyncingFromProfiles(true);
+    try {
+      let synced = 0;
+      let firstError: string | undefined;
+
+      for (const t of candidates) {
+        const semClean = String(t.semestre || "1").replace(/\D/g, "") || "1";
+        const alreadyAssigned = activePeriodAssignments.some(
+          (a) =>
+            a.tutor_id === t.id &&
+            a.carrera.trim().toLowerCase() === (t.carrera || "").trim().toLowerCase() &&
+            a.grupo.trim().toLowerCase() === (t.grupo || "").trim().toLowerCase(),
+        );
+        if (alreadyAssigned) continue;
+
+        const res = await assignTutorToGroup({
+          tutor_id: t.id,
+          tutor_nombre: t.nombre,
+          carrera: t.carrera || TESH_TUTORIAS_CARRERAS[0],
+          semestre: semClean,
+          grupo: t.grupo || "101",
+          periodo: selectedPeriodo,
+        });
+        if (res.ok) {
+          synced += 1;
+        } else if (!firstError) {
+          firstError = res.error;
+        }
+      }
+
+      if (synced > 0) {
+        toast.success(
+          `Se sincronizaron ${synced} asignación(es) de tutores hacia el periodo ${selectedPeriodo}.`,
+        );
+        await loadAll();
+      } else if (firstError) {
+        toast.error(firstError);
+      } else {
+        toast.info("Todos los tutores con grupo en su perfil ya están asignados en este periodo.");
+      }
+    } finally {
+      setIsSyncingFromProfiles(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Cabecera de sección */}
@@ -492,22 +779,79 @@ export function TutoresAsignacionPanel({
             Asignación de Tutores por Periodo y Recursamiento
           </h2>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Administra las 7 carreras del TESH, semestres 1º al 9º, cambios semestrales y alumnos en
-            recursamiento.
+            Administra tutores registrados, carreras del TESH, programas especiales (ej. PA),
+            semestres y alumnos en recursamiento.
           </p>
         </div>
 
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={loadAll}
-          className="rounded-xl text-xs font-semibold w-fit"
-        >
-          <RefreshCw className={`mr-1.5 size-3.5 ${isLoading ? "animate-spin" : ""}`} />
-          Actualizar datos
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            onClick={handleOpenAddTutor}
+            className="rounded-xl bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-bold"
+          >
+            <UserPlus className="mr-1.5 size-3.5" />
+            Agregar Tutor
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleOpenQuickAssign}
+            className="rounded-xl border-[#1B198F]/35 text-[#1B198F] dark:text-indigo-300 text-xs font-bold"
+          >
+            <Plus className="mr-1.5 size-3.5" />
+            Asignar grupo / PA
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={loadAll}
+            className="rounded-xl text-xs font-semibold w-fit"
+          >
+            <RefreshCw className={`mr-1.5 size-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            Actualizar datos
+          </Button>
+        </div>
       </div>
+
+      {/* Diagnóstico RLS cuando Supabase solo permite ver 1 fila (la propia) */}
+      {rlsBlockedSuspected && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-amber-300 bg-amber-50/90 p-4 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="size-4.5 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold">
+                Supabase solo está devolviendo tu propio perfil (política RLS activa en{" "}
+                <code className="font-mono">public.profiles</code>).
+              </p>
+              <p className="text-[11px] opacity-90">
+                Para ver a los tutores, psicólogos y estudiantes reales ya registrados en tu base de
+                datos, ejecuta el script{" "}
+                <code className="font-mono font-semibold">
+                  supabase/fix_rls_and_connections.sql
+                </code>{" "}
+                en el SQL Editor de Supabase y luego presiona &quot;Actualizar datos&quot;.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={loadAll}
+            className="rounded-xl border-amber-400 bg-white/80 text-amber-900 hover:bg-white dark:bg-amber-900/40 dark:text-amber-100 text-xs font-bold shrink-0"
+          >
+            <RefreshCw className={`mr-1.5 size-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            Reintentar lectura
+          </Button>
+        </div>
+      )}
 
       {/* Pestañas del módulo (cuando no se ocultan desde el sidebar del Coordinador) */}
       {!hideInternalTabs && (
@@ -860,19 +1204,61 @@ export function TutoresAsignacionPanel({
               </div>
 
               {/* Tutores disponibles */}
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mr-1">
-                  Tutores disponibles:
-                </span>
-                {tutores.map((t) => (
-                  <span
-                    key={t.id}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-xs"
-                  >
-                    <UserCheck className="size-3 text-[#1B198F] dark:text-indigo-300" />
-                    <span className="font-semibold text-foreground">{t.nombre}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground mr-1">
+                    Tutores disponibles ({tutores.length}):
                   </span>
-                ))}
+                  {tutores.length === 0 ? (
+                    <span className="text-xs text-amber-700 dark:text-amber-300 font-medium">
+                      Aún no hay cuentas con rol &apos;tutor&apos; visibles. Agrega o promueve un
+                      tutor con el botón &quot;Agregar Tutor&quot;.
+                    </span>
+                  ) : (
+                    tutores.map((t) => (
+                      <span
+                        key={t.id}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1 text-xs"
+                      >
+                        <UserCheck className="size-3 text-[#1B198F] dark:text-indigo-300" />
+                        <span className="font-semibold text-foreground">{t.nombre}</span>
+                        {(t.carrera || t.grupo) && (
+                          <span className="text-[10px] text-muted-foreground">
+                            · {[t.carrera, t.grupo].filter(Boolean).join(" ")}
+                          </span>
+                        )}
+                      </span>
+                    ))
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasProfileBasedTutors && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isSyncingFromProfiles}
+                      onClick={handleSyncTutorsFromProfiles}
+                      className="rounded-lg text-xs font-semibold h-7.5 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                    >
+                      <RefreshCw
+                        className={`mr-1 size-3 ${isSyncingFromProfiles ? "animate-spin" : ""}`}
+                      />
+                      {isSyncingFromProfiles ? "Sincronizando..." : "Sincronizar desde perfiles"}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleOpenAddTutor}
+                    className="rounded-lg text-xs font-semibold h-7.5 border-[#1B198F]/30 text-[#1B198F] dark:text-indigo-300"
+                  >
+                    <UserPlus className="mr-1 size-3" />
+                    Agregar Tutor
+                  </Button>
+                </div>
               </div>
 
               {/* Controles de la grilla */}
@@ -887,8 +1273,8 @@ export function TutoresAsignacionPanel({
                     onChange={(e) => setGridCareerFilter(e.target.value)}
                     className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
                   >
-                    <option value="all">Todas las carreras (7)</option>
-                    {TESH_TUTORIAS_CARRERAS.map((career) => (
+                    <option value="all">Todas las carreras ({dynamicCareers.length})</option>
+                    {dynamicCareers.map((career) => (
                       <option key={career} value={career}>
                         {career}
                       </option>
@@ -1095,7 +1481,7 @@ export function TutoresAsignacionPanel({
               className="rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none h-10"
             >
               <option value="all">Todas las carreras</option>
-              {TESH_TUTORIAS_CARRERAS.map((career) => (
+              {dynamicCareers.map((career) => (
                 <option key={career} value={career}>
                   {career}
                 </option>
@@ -1313,14 +1699,17 @@ export function TutoresAsignacionPanel({
                   onChange={(e) => setEditCarrera(e.target.value)}
                   className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
                 >
-                  {!TESH_TUTORIAS_CARRERAS.includes(
-                    editCarrera as (typeof TESH_TUTORIAS_CARRERAS)[number],
-                  ) && <option value={editCarrera}>{editCarrera}</option>}
-                  {TESH_TUTORIAS_CARRERAS.map((career) => (
-                    <option key={career} value={career}>
-                      {career}
-                    </option>
-                  ))}
+                  {!dynamicCareers.includes(editCarrera) && (
+                    <option value={editCarrera}>{editCarrera}</option>
+                  )}
+                  <option value="PA">PA (Programa Académico / Propedéutico)</option>
+                  {dynamicCareers
+                    .filter((c) => c !== "PA")
+                    .map((career) => (
+                      <option key={career} value={career}>
+                        {career}
+                      </option>
+                    ))}
                 </select>
               </div>
 
@@ -1359,7 +1748,7 @@ export function TutoresAsignacionPanel({
                     id="recursamiento-grupo"
                     value={editGrupo}
                     onChange={(e) => setEditGrupo(e.target.value)}
-                    placeholder={`Ej. ${editSemestre}01`}
+                    placeholder={`Ej. ${editSemestre}01 o PA`}
                     className="rounded-xl text-xs sm:text-sm font-semibold h-9.5"
                   />
                 </div>
@@ -1385,6 +1774,368 @@ export function TutoresAsignacionPanel({
             >
               <Save className="mr-1.5 size-3.5" />
               {isUpdatingStudent ? "Guardando..." : "Guardar cambio de grupo"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal: Agregar o Promover Tutor */}
+      <Dialog
+        open={showAddTutorModal}
+        onOpenChange={(open) => {
+          if (!open && !isSavingTutor) setShowAddTutorModal(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-lg rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold text-[#1B198F] dark:text-foreground">
+              Agregar Tutor al Sistema
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Registra una cuenta nueva con rol=&apos;tutor&apos; o convierte un usuario existente
+              de Supabase, y opcionalmente asígnalo a un grupo o programa (ej. PA).
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-muted/30 p-1">
+            <button
+              type="button"
+              onClick={() => setAddTutorMode("create")}
+              className={`rounded-lg py-2 text-xs font-bold transition-colors cursor-pointer ${
+                addTutorMode === "create"
+                  ? "bg-[#1B198F] text-white"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Crear nueva cuenta
+            </button>
+            <button
+              type="button"
+              onClick={() => setAddTutorMode("promote")}
+              className={`rounded-lg py-2 text-xs font-bold transition-colors cursor-pointer ${
+                addTutorMode === "promote"
+                  ? "bg-[#1B198F] text-white"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Convertir usuario existente
+            </button>
+          </div>
+
+          <div className="space-y-4 py-1">
+            {addTutorMode === "create" ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-tutor-nombre" className="text-xs font-bold">
+                      Nombre completo <span className="text-rose-600">*</span>
+                    </Label>
+                    <Input
+                      id="new-tutor-nombre"
+                      value={newTutorNombre}
+                      onChange={(e) => setNewTutorNombre(e.target.value)}
+                      placeholder="Ej. Mtro. Juan Pérez"
+                      className="rounded-xl text-xs h-9.5"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-tutor-matricula" className="text-xs font-bold">
+                      Clave / Matrícula
+                    </Label>
+                    <Input
+                      id="new-tutor-matricula"
+                      value={newTutorMatricula}
+                      onChange={(e) => setNewTutorMatricula(e.target.value)}
+                      placeholder="Ej. TUT-2026"
+                      className="rounded-xl text-xs h-9.5"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-tutor-email" className="text-xs font-bold">
+                      Correo institucional <span className="text-rose-600">*</span>
+                    </Label>
+                    <Input
+                      id="new-tutor-email"
+                      type="email"
+                      value={newTutorEmail}
+                      onChange={(e) => setNewTutorEmail(e.target.value)}
+                      placeholder="tutor@tesh.mx"
+                      className="rounded-xl text-xs h-9.5"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="new-tutor-password" className="text-xs font-bold">
+                      Contraseña temporal <span className="text-rose-600">*</span>
+                    </Label>
+                    <Input
+                      id="new-tutor-password"
+                      type="password"
+                      value={newTutorPassword}
+                      onChange={(e) => setNewTutorPassword(e.target.value)}
+                      placeholder="Mínimo 8 caracteres"
+                      className="rounded-xl text-xs h-9.5"
+                    />
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-1.5">
+                <Label htmlFor="promote-user-select" className="text-xs font-bold">
+                  Selecciona una cuenta registrada en Supabase
+                </Label>
+                <select
+                  id="promote-user-select"
+                  value={promoteUserId}
+                  onChange={(e) => setPromoteUserId(e.target.value)}
+                  className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+                >
+                  <option value="">— Selecciona un usuario —</option>
+                  {promotableProfiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.nombre} ({p.rol || "estudiante"}
+                      {p.matricula ? ` · ${p.matricula}` : ""})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-border/80 bg-muted/20 p-3.5 space-y-3">
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tutorAssignInitialGroup}
+                  onChange={(e) => setTutorAssignInitialGroup(e.target.checked)}
+                  className="rounded border-border accent-[#1B198F]"
+                />
+                Asignar grupo / programa de inmediato ({selectedPeriodo})
+              </label>
+
+              {tutorAssignInitialGroup && (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="add-tutor-carrera" className="text-xs font-semibold">
+                      Carrera o programa
+                    </Label>
+                    <select
+                      id="add-tutor-carrera"
+                      value={newTutorCarrera}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewTutorCarrera(val);
+                        if (val === "PA") {
+                          setNewTutorGrupo("PA");
+                        }
+                      }}
+                      className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+                    >
+                      <option value="PA">PA (Programa Académico / Propedéutico)</option>
+                      {dynamicCareers
+                        .filter((c) => c !== "PA")
+                        .map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      <option value="__custom__">Otra carrera o programa...</option>
+                    </select>
+                  </div>
+
+                  {newTutorCarrera === "__custom__" && (
+                    <Input
+                      value={newTutorCustomCarrera}
+                      onChange={(e) => setNewTutorCustomCarrera(e.target.value)}
+                      placeholder="Escribe la carrera o programa (ej. PA)"
+                      className="rounded-xl text-xs h-9"
+                    />
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="add-tutor-semestre" className="text-xs font-semibold">
+                        Semestre
+                      </Label>
+                      <select
+                        id="add-tutor-semestre"
+                        value={newTutorSemestre}
+                        onChange={(e) => setNewTutorSemestre(e.target.value)}
+                        className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+                      >
+                        {SEMESTRES.map((s) => (
+                          <option key={s} value={s}>
+                            {s}º Semestre
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="add-tutor-grupo" className="text-xs font-semibold">
+                        Grupo
+                      </Label>
+                      <Input
+                        id="add-tutor-grupo"
+                        value={newTutorGrupo}
+                        onChange={(e) => setNewTutorGrupo(e.target.value)}
+                        placeholder="Ej. PA o 501"
+                        className="rounded-xl text-xs h-9"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isSavingTutor}
+              onClick={() => setShowAddTutorModal(false)}
+              className="rounded-xl text-xs font-semibold"
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={isSavingTutor}
+              onClick={handleSubmitAddTutor}
+              className="rounded-xl bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-bold"
+            >
+              <UserPlus className="mr-1.5 size-3.5" />
+              {isSavingTutor ? "Guardando..." : "Guardar tutor"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal: Asignar Grupo o Programa (ej. PA) directamente a un Tutor */}
+      <Dialog
+        open={showQuickAssignModal}
+        onOpenChange={(open) => {
+          if (!open && !isSavingQuickAssign) setShowQuickAssignModal(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-md rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold text-[#1B198F] dark:text-foreground">
+              Asignar Tutor a Grupo o Programa
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              Asigna directamente un tutor a cualquier grupo semestral o programa especial como PA
+              para el periodo {selectedPeriodo}.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-1">
+            <div className="space-y-1.5">
+              <Label htmlFor="quick-tutor-select" className="text-xs font-bold">
+                Tutor
+              </Label>
+              <select
+                id="quick-tutor-select"
+                value={quickTutorId}
+                onChange={(e) => setQuickTutorId(e.target.value)}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+              >
+                <option value="">— Selecciona un tutor —</option>
+                {tutores.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.nombre} {t.matricula ? `(${t.matricula})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="quick-carrera-select" className="text-xs font-bold">
+                Carrera o programa
+              </Label>
+              <select
+                id="quick-carrera-select"
+                value={quickCarrera}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setQuickCarrera(val);
+                  if (val === "PA") setQuickGrupo("PA");
+                }}
+                className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+              >
+                <option value="PA">PA (Programa Académico / Propedéutico)</option>
+                {dynamicCareers
+                  .filter((c) => c !== "PA")
+                  .map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                <option value="__custom__">Otra carrera o programa...</option>
+              </select>
+            </div>
+
+            {quickCarrera === "__custom__" && (
+              <Input
+                value={quickCustomCarrera}
+                onChange={(e) => setQuickCustomCarrera(e.target.value)}
+                placeholder="Nombre de la carrera o programa"
+                className="rounded-xl text-xs h-9.5"
+              />
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="quick-semestre-select" className="text-xs font-bold">
+                  Semestre
+                </Label>
+                <select
+                  id="quick-semestre-select"
+                  value={quickSemestre}
+                  onChange={(e) => setQuickSemestre(e.target.value)}
+                  className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
+                >
+                  {SEMESTRES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}º Semestre
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="quick-grupo-input" className="text-xs font-bold">
+                  Grupo
+                </Label>
+                <Input
+                  id="quick-grupo-input"
+                  value={quickGrupo}
+                  onChange={(e) => setQuickGrupo(e.target.value)}
+                  placeholder="Ej. PA o 501"
+                  className="rounded-xl text-xs sm:text-sm font-semibold h-9.5"
+                />
+              </div>
+            </div>
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isSavingQuickAssign}
+              onClick={() => setShowQuickAssignModal(false)}
+              className="rounded-xl text-xs font-semibold"
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={isSavingQuickAssign || !quickTutorId || !quickGrupo.trim()}
+              onClick={handleSubmitQuickAssign}
+              className="rounded-xl bg-[#1B198F] hover:bg-[#1B198F]/90 text-white text-xs font-bold"
+            >
+              <Save className="mr-1.5 size-3.5" />
+              {isSavingQuickAssign ? "Asignando..." : "Guardar asignación"}
             </Button>
           </DialogFooter>
         </DialogContent>
