@@ -558,7 +558,7 @@ export function PsychologistAgenda({
             className="rounded-xl bg-teal text-white hover:bg-teal/90 gap-1.5 shadow-sm text-xs font-semibold h-9"
           >
             <CalendarPlus className="size-4" />
-            <span>+ Agendar Cita con Paciente</span>
+            <span>Agendar Cita con Paciente</span>
           </Button>
         </div>
       </div>

@@ -28,6 +28,8 @@ export interface ScreeningState {
   paciente: ScreeningPatientData;
   gad7Items: number[];
   phq9Items: number[];
+  gad7Total?: number;
+  phq9Total?: number;
   folio?: string;
   nivel?: ScreeningNivel;
 }
@@ -633,33 +635,11 @@ export function processEliMessage(
           ? "Orientación o Terapia Psicológica recomendada"
           : "Consejería preventiva opcional";
 
-    // FORMATO JSON FINAL (claves exactas, sin acentos, al terminar el ítem 9)
-    const jsonOutput = JSON.stringify({
-      paciente: {
-        iniciales: currentState.paciente.iniciales || "",
-        edad: currentState.paciente.edad || 0,
-        sexo: currentState.paciente.sexo || "",
-        fecha: currentState.paciente.fecha || new Date().toLocaleDateString("es-MX"),
-      },
-      GAD_7: {
-        total: gad7Total,
-        items: currentState.gad7Items,
-      },
-      PHQ_9: {
-        total: phq9Total,
-        items: updatedItems,
-        item9: item9Score,
-      },
-      alerta: isCrisis,
-      recomendaciones,
-    });
-
-    // Construcción de la respuesta de Eli (si aún no hay folio del servidor, no inventar ninguno)
+    // Construcción de la respuesta de Eli (sin exponer puntajes numéricos al estudiante)
     const replyText = buildEliCompletionMessage({
       folio,
       nivel,
       hasCrisisItem9,
-      jsonOutput,
     });
 
     const finalJson: ScreeningFinalJson = {

@@ -77,6 +77,7 @@ export interface CaseSummary {
   notesCount?: number;
   modo_acompanamiento?: boolean;
   bloqueado?: boolean;
+  alertCount?: number;
 }
 
 export type AppointmentModality = "presencial" | "en-linea";

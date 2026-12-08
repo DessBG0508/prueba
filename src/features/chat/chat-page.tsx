@@ -181,12 +181,21 @@ export function ChatPage() {
     semestre: user?.semestre,
   };
 
-  // RD-07: Bloqueo persistente desde la base de datos (Supabase)
+  // RD-07: Bloqueo persistente desde la base de datos (Supabase) y bloqueo inmediato en sesión
   const [isBlockedByBackend, setIsBlockedByBackend] = useState(false);
+  const [intraSessionRiskBlocked, setIntraSessionRiskBlocked] = useState(false);
   const [blockedFolio, setBlockedFolio] = useState<string | null>(null);
   const [blockedCitaStatus, setBlockedCitaStatus] = useState<
     "sin_cita" | "pendiente" | "realizada" | "no_asistio"
   >("sin_cita");
+  const [blockedTamizajeSummary, setBlockedTamizajeSummary] = useState<{
+    folio?: string;
+    nivel: ScreeningNivel;
+    gad7Total?: number;
+    phq9Total?: number;
+    item9?: number;
+    fecha?: string;
+  } | null>(null);
 
   // Inicializar sesiones scoped por usuario
   const [sessions, setSessions] = useState<ChatSession[]>(() => {
@@ -242,6 +251,10 @@ export function ChatPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isSubmittingTamizajeRef = useRef(false);
+  const sessionsRef = useRef<ChatSession[]>(sessions);
+  useEffect(() => {
+    sessionsRef.current = sessions;
+  }, [sessions]);
 
   // Obtener sesión activa
   const activeSession =
@@ -253,11 +266,16 @@ export function ChatPage() {
 
   const isRealUser = Boolean(user?.id && !isDemoUserId(user.id));
   const isDemoSession = DEMO_MODE && !isRealUser;
+  const isRiskNivel =
+    screeningState.step === "completed" &&
+    (screeningState.nivel === "amarillo" || screeningState.nivel === "rojo");
 
   // RD-07: Fix definitivo de bloqueo:
-  // 1. isEffectiveBlocked depende ÚNICAMENTE de isBlockedByBackend (que consulta Supabase).
-  // 2. Solo en sesión demo local se fuerza a false; si inició sesión con cuenta real de Supabase, respeta la BD.
-  const isEffectiveBlocked = isDemoSession ? false : isBlockedByBackend;
+  // 1. En sesión demo local se fuerza a false para permitir pruebas ilimitadas.
+  // 2. En cuenta real, bloquea si la BD (bloqueado=true) o el resultado actual es amarillo/rojo.
+  const isEffectiveBlocked = isDemoSession
+    ? false
+    : isBlockedByBackend || intraSessionRiskBlocked || isRiskNivel;
   const isGatedByRisk = isEffectiveBlocked;
 
   const scrollToBottom = useCallback(() => {
@@ -318,48 +336,55 @@ export function ChatPage() {
       }
 
       try {
-        let patientRow: {
+        type PatientQueryRow = {
           id?: string | number;
           bloqueado?: boolean | null;
           folio?: string | null;
-        } | null = null;
+          iniciales?: string | null;
+          edad?: number | null;
+          sexo?: string | null;
+          fecha_registro?: string | null;
+          created_at?: string | null;
+        };
+
+        let patientRow: PatientQueryRow | null = null;
         let queryCompleted = false;
 
         // Intentar consultar ordenando por fecha_registro, created_at, o id
         const q1 = await supabase
           .from("pacientes")
-          .select("id, bloqueado, folio, fecha_registro")
+          .select("*")
           .eq("user_id", authUserId)
           .order("fecha_registro", { ascending: false })
           .limit(1)
           .maybeSingle();
 
         if (!q1.error) {
-          patientRow = q1.data;
+          patientRow = q1.data as PatientQueryRow | null;
           queryCompleted = true;
         } else {
           const q2 = await supabase
             .from("pacientes")
-            .select("id, bloqueado, folio, created_at")
+            .select("*")
             .eq("user_id", authUserId)
             .order("created_at", { ascending: false })
             .limit(1)
             .maybeSingle();
 
           if (!q2.error) {
-            patientRow = q2.data;
+            patientRow = q2.data as PatientQueryRow | null;
             queryCompleted = true;
           } else {
             const q3 = await supabase
               .from("pacientes")
-              .select("id, bloqueado, folio")
+              .select("*")
               .eq("user_id", authUserId)
               .order("id", { ascending: false })
               .limit(1)
               .maybeSingle();
 
             if (!q3.error) {
-              patientRow = q3.data;
+              patientRow = q3.data as PatientQueryRow | null;
               queryCompleted = true;
             }
           }
@@ -368,14 +393,347 @@ export function ChatPage() {
         if (queryCompleted && isMounted) {
           if (patientRow && patientRow.bloqueado === true) {
             setIsBlockedByBackend(true);
+            setIntraSessionRiskBlocked(true);
             setBlockedFolio(patientRow.folio || null);
             if (patientRow.folio) {
               setStoredUserFolio(authUserId, patientRow.folio, user?.email);
             }
+
+            // Consultar el último tamizaje y resultado del estudiante en Supabase
+            const officialFolio = patientRow.folio || "";
+            let resolvedNivel: ScreeningNivel | undefined;
+            let resolvedGad7Total: number | undefined;
+            let resolvedPhq9Total: number | undefined;
+            let resolvedItem9: number | undefined;
+            let resolvedGad7Items: number[] = [];
+            let resolvedPhq9Items: number[] = [];
+            let resolvedFecha: string | undefined =
+              patientRow.fecha_registro || patientRow.created_at || undefined;
+
+            if (officialFolio) {
+              try {
+                let tamRows: Record<string, unknown>[] | null = null;
+                const r1 = await supabase
+                  .from("respuestas_tamizaje")
+                  .select("*")
+                  .eq("folio", officialFolio)
+                  .order("creado_en", { ascending: false })
+                  .limit(10);
+
+                if (!r1.error && Array.isArray(r1.data)) {
+                  tamRows = r1.data as Record<string, unknown>[];
+                } else {
+                  const r2 = await supabase
+                    .from("respuestas_tamizaje")
+                    .select("*")
+                    .eq("folio", officialFolio)
+                    .order("created_at", { ascending: false })
+                    .limit(10);
+                  if (!r2.error && Array.isArray(r2.data)) {
+                    tamRows = r2.data as Record<string, unknown>[];
+                  } else {
+                    const r3 = await supabase
+                      .from("respuestas_tamizaje")
+                      .select("*")
+                      .eq("folio", officialFolio)
+                      .limit(10);
+                    if (!r3.error && Array.isArray(r3.data)) {
+                      tamRows = r3.data as Record<string, unknown>[];
+                    }
+                  }
+                }
+
+                const levelRank: Record<ScreeningNivel, number> = {
+                  verde: 0,
+                  amarillo: 1,
+                  rojo: 2,
+                };
+
+                if (tamRows && tamRows.length > 0) {
+                  for (const row of tamRows) {
+                    const rawNiv = String(row.nivel || row.ultimo_nivel || "").toLowerCase();
+                    if (rawNiv === "rojo" || rawNiv === "amarillo" || rawNiv === "verde") {
+                      if (!resolvedNivel || levelRank[rawNiv] > levelRank[resolvedNivel]) {
+                        resolvedNivel = rawNiv;
+                      }
+                    }
+
+                    const inst = String(row.instrumento || "").toUpperCase();
+                    const rawResp = row.respuestas ?? row.items;
+                    const parsedItems = Array.isArray(rawResp)
+                      ? rawResp.map((v) => Number(v) || 0)
+                      : [];
+
+                    if (inst === "GAD7" || inst === "GAD-7") {
+                      if (
+                        resolvedGad7Total === undefined &&
+                        row.total !== undefined &&
+                        row.total !== null
+                      ) {
+                        resolvedGad7Total = Number(row.total);
+                      }
+                      if (resolvedGad7Items.length === 0 && parsedItems.length > 0) {
+                        resolvedGad7Items = parsedItems;
+                      }
+                    } else if (inst === "PHQ9" || inst === "PHQ-9") {
+                      if (
+                        resolvedPhq9Total === undefined &&
+                        row.total !== undefined &&
+                        row.total !== null
+                      ) {
+                        resolvedPhq9Total = Number(row.total);
+                      }
+                      if (
+                        resolvedItem9 === undefined &&
+                        row.item9 !== undefined &&
+                        row.item9 !== null
+                      ) {
+                        resolvedItem9 = Number(row.item9);
+                      }
+                      if (resolvedPhq9Items.length === 0 && parsedItems.length > 0) {
+                        resolvedPhq9Items = parsedItems;
+                      }
+                    } else {
+                      const gVal = row.gad7_total ?? row.gad_total;
+                      const pVal = row.phq9_total ?? row.phq_total;
+                      if (resolvedGad7Total === undefined && gVal !== undefined && gVal !== null) {
+                        resolvedGad7Total = Number(gVal);
+                      }
+                      if (resolvedPhq9Total === undefined && pVal !== undefined && pVal !== null) {
+                        resolvedPhq9Total = Number(pVal);
+                      }
+                      if (
+                        resolvedItem9 === undefined &&
+                        row.item9 !== undefined &&
+                        row.item9 !== null
+                      ) {
+                        resolvedItem9 = Number(row.item9);
+                      }
+                    }
+
+                    if (!resolvedFecha && (row.creado_en || row.created_at)) {
+                      resolvedFecha = String(row.creado_en || row.created_at);
+                    }
+                  }
+                }
+
+                // Fallback opcional a para_psicologo si respuestas_tamizaje no devolvió datos
+                if (resolvedGad7Total === undefined && resolvedPhq9Total === undefined) {
+                  const { data: vistaRow } = await supabase
+                    .from("para_psicologo")
+                    .select("folio, ultimo_nivel, gad7_total, phq9_total, item9, ultimo_tamizaje")
+                    .eq("folio", officialFolio)
+                    .maybeSingle();
+
+                  if (vistaRow) {
+                    const vNiv = String(vistaRow.ultimo_nivel || "").toLowerCase();
+                    if (vNiv === "rojo" || vNiv === "amarillo" || vNiv === "verde") {
+                      resolvedNivel = vNiv;
+                    }
+                    if (vistaRow.gad7_total !== null && vistaRow.gad7_total !== undefined) {
+                      resolvedGad7Total = Number(vistaRow.gad7_total);
+                    }
+                    if (vistaRow.phq9_total !== null && vistaRow.phq9_total !== undefined) {
+                      resolvedPhq9Total = Number(vistaRow.phq9_total);
+                    }
+                    if (vistaRow.item9 !== null && vistaRow.item9 !== undefined) {
+                      resolvedItem9 = Number(vistaRow.item9);
+                    }
+                    if (!resolvedFecha && vistaRow.ultimo_tamizaje) {
+                      resolvedFecha = String(vistaRow.ultimo_tamizaje);
+                    }
+                  }
+                }
+              } catch {
+                // Continuar con lo que se tenga de pacientes o sesión local
+              }
+            }
+
+            if (!isMounted) return;
+
+            const userIdOrEmail = authUserId || user?.id || user?.email;
+            const currentSessions =
+              sessionsRef.current.length > 0
+                ? sessionsRef.current
+                : loadUserSessions(userIdOrEmail, {
+                    iniciales: getInitialsFromName(user?.name, user?.email),
+                    semestre: user?.semestre,
+                  });
+
+            const matchingCompleted =
+              (officialFolio &&
+                currentSessions.find(
+                  (s) =>
+                    s.screeningState?.step === "completed" &&
+                    s.screeningState?.folio === officialFolio,
+                )) ||
+              currentSessions.find((s) => s.screeningState?.step === "completed");
+
+            const finalNivel: ScreeningNivel =
+              resolvedNivel ||
+              matchingCompleted?.screeningState?.nivel ||
+              ((resolvedItem9 ?? 0) > 0 ||
+              (resolvedPhq9Total ?? 0) >= 20 ||
+              (resolvedGad7Total ?? 0) >= 15
+                ? "rojo"
+                : "amarillo");
+
+            const finalGad7Total =
+              resolvedGad7Total ??
+              matchingCompleted?.screeningState?.gad7Total ??
+              (matchingCompleted?.screeningState?.gad7Items?.length
+                ? matchingCompleted.screeningState.gad7Items.reduce((a, b) => a + b, 0)
+                : undefined);
+
+            const finalPhq9Total =
+              resolvedPhq9Total ??
+              matchingCompleted?.screeningState?.phq9Total ??
+              (matchingCompleted?.screeningState?.phq9Items?.length
+                ? matchingCompleted.screeningState.phq9Items.reduce((a, b) => a + b, 0)
+                : undefined);
+
+            setBlockedTamizajeSummary({
+              folio: officialFolio || matchingCompleted?.screeningState?.folio,
+              nivel: finalNivel,
+              gad7Total: finalGad7Total,
+              phq9Total: finalPhq9Total,
+              item9: resolvedItem9,
+              fecha: resolvedFecha,
+            });
+
+            if (matchingCompleted) {
+              // Asegurar que la sesión completada sea la activa y tenga folio/nivel/totales actualizados
+              const enrichedSession: ChatSession = {
+                ...matchingCompleted,
+                screeningState: {
+                  ...matchingCompleted.screeningState,
+                  folio: officialFolio || matchingCompleted.screeningState.folio,
+                  nivel: matchingCompleted.screeningState.nivel || finalNivel,
+                  gad7Total: finalGad7Total,
+                  phq9Total: finalPhq9Total,
+                },
+              };
+              const updatedList = currentSessions.map((s) =>
+                s.id === matchingCompleted.id ? enrichedSession : s,
+              );
+              setSessions(updatedList);
+              setActiveSessionId(enrichedSession.id);
+              if (userIdOrEmail) {
+                try {
+                  localStorage.setItem(
+                    getChatSessionsStorageKey(userIdOrEmail),
+                    JSON.stringify(updatedList),
+                  );
+                  localStorage.setItem(
+                    getActiveSessionStorageKey(userIdOrEmail),
+                    enrichedSession.id,
+                  );
+                } catch {
+                  // ignore
+                }
+              }
+            } else {
+              // Reconstruir el último tamizaje y resultado desde Supabase para que sea visible aunque localStorage esté vacío o reiniciado
+              const formattedDate = resolvedFecha
+                ? new Date(resolvedFecha).toLocaleDateString("es-MX", {
+                    day: "2-digit",
+                    month: "2-digit",
+                    year: "numeric",
+                  })
+                : getTodayFormattedDate();
+
+              const replyText = buildEliCompletionMessage({
+                folio: officialFolio || null,
+                nivel: finalNivel,
+                hasCrisisItem9: (resolvedItem9 ?? 0) > 0,
+              });
+
+              const timestampLabel = resolvedFecha
+                ? new Date(resolvedFecha).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })
+                : new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+              const restoredWelcomeMsg: EliMessage = {
+                id: crypto.randomUUID(),
+                sender: "eli",
+                text: ELI_WELCOME_MESSAGE,
+                timestamp: timestampLabel,
+              };
+
+              const restoredResultMsg: EliMessage = {
+                id: crypto.randomUUID(),
+                sender: "eli",
+                text: `Último tamizaje registrado · Nivel: ${finalNivel.toUpperCase()}\n\n${replyText}`,
+                isCrisisProtocol: finalNivel === "rojo" || (resolvedItem9 ?? 0) > 0,
+                crisisData:
+                  finalNivel === "rojo" || (resolvedItem9 ?? 0) > 0
+                    ? {
+                        actionLabel: "Contactar a Línea de la Vida ahora",
+                        actionRoute: "/alerta",
+                        helplineName: "Línea de la Vida",
+                        helphoneNumber: "800 911 2000",
+                      }
+                    : undefined,
+                timestamp: timestampLabel,
+              };
+
+              const initials =
+                patientRow.iniciales || getInitialsFromName(user?.name, user?.email) || "EST";
+
+              const restoredSession: ChatSession = {
+                id: `session-restored-${officialFolio || Date.now()}`,
+                title: `Tamizaje — ${initials}`,
+                updatedAt: formattedDate,
+                preview: `Folio ${officialFolio || "Registrado"} · Nivel ${finalNivel}`,
+                messages: [restoredWelcomeMsg, restoredResultMsg],
+                screeningState: {
+                  step: "completed",
+                  currentQuestionIndex: 8,
+                  paciente: {
+                    iniciales: initials,
+                    edad: patientRow.edad || 0,
+                    sexo: patientRow.sexo || "",
+                    fecha: formattedDate,
+                    semestre: user?.semestre,
+                  },
+                  gad7Items: resolvedGad7Items,
+                  phq9Items: resolvedPhq9Items,
+                  gad7Total: finalGad7Total,
+                  phq9Total: finalPhq9Total,
+                  folio: officialFolio || undefined,
+                  nivel: finalNivel,
+                },
+              };
+
+              const nonEmptyExisting = currentSessions.filter(
+                (s) => s.messages.length > 1 || s.screeningState?.step === "completed",
+              );
+              const nextSessions = [restoredSession, ...nonEmptyExisting];
+              setSessions(nextSessions);
+              setActiveSessionId(restoredSession.id);
+              if (userIdOrEmail) {
+                try {
+                  localStorage.setItem(
+                    getChatSessionsStorageKey(userIdOrEmail),
+                    JSON.stringify(nextSessions),
+                  );
+                  localStorage.setItem(
+                    getActiveSessionStorageKey(userIdOrEmail),
+                    restoredSession.id,
+                  );
+                } catch {
+                  // ignore
+                }
+              }
+            }
           } else if (!patientRow || patientRow.bloqueado === false) {
             // FUENTE ÚNICA DE VERDAD: Si no hay registro en BD o bloqueado=false, NO hay gating
             setIsBlockedByBackend(false);
+            setIntraSessionRiskBlocked(false);
             setBlockedFolio(null);
+            setBlockedTamizajeSummary(null);
 
             setSessions((prevSessions) => {
               const hasCompleted = prevSessions.some((s) => s.screeningState?.step === "completed");
@@ -644,21 +1002,33 @@ export function ChatPage() {
     submissionError,
   ]);
 
-  // REINICIAR CHAT COMPLETAMENTE: Permite al estudiante iniciar una evaluación limpia
-  const handleResetChat = async () => {
-    try {
-      let authUserId = user?.id;
-      if (!authUserId) {
-        const { data: authData } = await supabase.auth.getUser();
-        authUserId = authData?.user?.id;
-      }
-      if (authUserId && isRealUser) {
-        await supabase.from("pacientes").update({ bloqueado: false }).eq("user_id", authUserId);
-      }
-    } catch {
-      // ignore
+  // REINICIAR CHAT COMPLETAMENTE: Permite al estudiante iniciar una evaluación limpia (solo si no está bloqueado)
+  const handleResetChat = () => {
+    console.log("=== HANDLE RESET CHAT ===");
+    console.log("isDemoSession:", isDemoSession);
+    console.log("isBlockedByBackend:", isBlockedByBackend);
+    console.log("intraSessionRiskBlocked:", intraSessionRiskBlocked);
+    console.log("screeningState.step:", screeningState.step);
+    console.log("screeningState.nivel:", screeningState.nivel);
+    console.log("isRiskNivel:", isRiskNivel);
+    console.log("isEffectiveBlocked:", isEffectiveBlocked);
+
+    const bloqueadoDirecto =
+      !isDemoSession &&
+      (isBlockedByBackend ||
+        intraSessionRiskBlocked ||
+        (screeningState.step === "completed" &&
+          (screeningState.nivel === "amarillo" || screeningState.nivel === "rojo")));
+
+    if (bloqueadoDirecto) {
+      toast.warning(
+        "Tu tamizaje está en resguardo. Solo el psicólogo del TESH puede reactivar o autorizar una nueva evaluación.",
+      );
+      return;
     }
+
     setIsBlockedByBackend(false);
+    setIntraSessionRiskBlocked(false);
     resetBackendScreeningState();
     setSubmissionError(null);
     setPendingSubmissionPayload(null);
@@ -802,26 +1172,6 @@ export function ChatPage() {
       const phq9Total = phq9Items.reduce((a, b) => a + b, 0);
       const item9Score = phq9Items[8] ?? 0;
 
-      const recomendaciones =
-        serverNivel === "rojo"
-          ? "Atención prioritaria inmediata en Terapia Psicológica"
-          : serverNivel === "amarillo"
-            ? "Orientación o Terapia Psicológica recomendada"
-            : "Consejería preventiva opcional";
-
-      const jsonOutput = JSON.stringify({
-        paciente: {
-          iniciales: finalPayload.paciente.iniciales || "",
-          edad: finalPayload.paciente.edad || 0,
-          sexo: finalPayload.paciente.sexo || "",
-          fecha: finalPayload.paciente.fecha || new Date().toLocaleDateString("es-MX"),
-        },
-        GAD_7: { total: gad7Total, items: gad7Items },
-        PHQ_9: { total: phq9Total, items: phq9Items, item9: item9Score },
-        alerta: isCrisis,
-        recomendaciones,
-      });
-
       const localFolio = finalPayload.folio || "";
       const officialFolio = serverFolio || localFolio;
       const folioDiffers = Boolean(serverFolio && localFolio && serverFolio !== localFolio);
@@ -841,7 +1191,6 @@ export function ChatPage() {
           folio: officialFolio,
           nivel: serverNivel,
           hasCrisisItem9: item9Score > 0,
-          jsonOutput,
         });
       }
 
@@ -881,6 +1230,8 @@ export function ChatPage() {
         currentQuestionIndex: 8,
         gad7Items,
         phq9Items,
+        gad7Total,
+        phq9Total,
         folio: officialFolio || undefined,
         nivel: serverNivel,
       };
@@ -897,12 +1248,34 @@ export function ChatPage() {
         s.id === activeSession.id ? updatedSessionFinal : s,
       );
       persistSessions(finalSessions);
-      if (
-        !DEMO_MODE &&
-        (serverNivel === "amarillo" || serverNivel === "rojo" || Boolean(nestedData?.bloqueado))
-      ) {
+      console.log("=== RESPUESTA TAMIZAJE (REINTENTO) ===");
+      console.log("nivel:", serverNivel, "| raw:", nestedData?.nivel);
+      console.log("bloqueado:", nestedData?.bloqueado);
+      console.log("alerta:", nestedData?.alerta);
+      console.log("folio:", officialFolio);
+
+      const debeBloquear =
+        serverNivel === "amarillo" || serverNivel === "rojo" || nestedData?.bloqueado === true;
+
+      if (!isDemoSession && debeBloquear) {
+        console.log(">>> BLOQUEO ACTIVADO <<<");
         setIsBlockedByBackend(true);
+        setIntraSessionRiskBlocked(true);
         setBlockedFolio(officialFolio || null);
+        setBlockedTamizajeSummary({
+          folio: officialFolio || undefined,
+          nivel: serverNivel,
+          gad7Total,
+          phq9Total,
+          item9: item9Score,
+          fecha: getTodayFormattedDate(),
+        });
+      } else {
+        console.log(">>> NO SE BLOQUEA <<<", {
+          isDemoSession,
+          nivel: serverNivel,
+          bloqueado: nestedData?.bloqueado,
+        });
       }
       toast.success("Tamizaje registrado correctamente");
 
@@ -952,7 +1325,22 @@ export function ChatPage() {
 
   // NUEVA CONVERSACIÓN
   const handleNewConversation = () => {
+    const bloqueadoDirecto =
+      !isDemoSession &&
+      (isBlockedByBackend ||
+        intraSessionRiskBlocked ||
+        (screeningState.step === "completed" &&
+          (screeningState.nivel === "amarillo" || screeningState.nivel === "rojo")));
+
+    if (bloqueadoDirecto) {
+      toast.warning(
+        "Tu tamizaje está en revisión. Solo el psicólogo del TESH puede autorizar uno nuevo tras revisar tus respuestas.",
+      );
+      return;
+    }
+
     setIsBlockedByBackend(false);
+    setIntraSessionRiskBlocked(false);
     resetBackendScreeningState();
     const freshSession = createFreshSession(defaultPaciente);
     const updated = [freshSession, ...sessions];
@@ -979,7 +1367,22 @@ export function ChatPage() {
 
   // BORRAR HISTORIAL COMPLETO
   const handleClearAllHistory = () => {
+    const bloqueadoDirecto =
+      !isDemoSession &&
+      (isBlockedByBackend ||
+        intraSessionRiskBlocked ||
+        (screeningState.step === "completed" &&
+          (screeningState.nivel === "amarillo" || screeningState.nivel === "rojo")));
+
+    if (bloqueadoDirecto) {
+      toast.warning(
+        "Tu tamizaje está en revisión. Solo el psicólogo del TESH puede autorizar uno nuevo tras revisar tus respuestas.",
+      );
+      return;
+    }
+
     setIsBlockedByBackend(false);
+    setIntraSessionRiskBlocked(false);
     resetBackendScreeningState();
     const freshSession = createFreshSession(defaultPaciente);
     persistSessions([freshSession], freshSession.id);
@@ -1087,6 +1490,11 @@ export function ChatPage() {
         setStoredUserFolio(user?.id || user?.email || "", existingFolio);
       }
       persistSessions(finalSessions);
+      if (!isDemoSession) {
+        setIsBlockedByBackend(true);
+        setIntraSessionRiskBlocked(true);
+        if (existingFolio) setBlockedFolio(existingFolio);
+      }
       isSubmittingTamizajeRef.current = false;
       setIsTyping(false);
 
@@ -1210,16 +1618,6 @@ export function ChatPage() {
           minute: "2-digit",
         });
 
-        const jsonOutput = stepResult.finalJson
-          ? JSON.stringify({
-              paciente: stepResult.finalJson.paciente,
-              GAD_7: stepResult.finalJson.GAD_7,
-              PHQ_9: stepResult.finalJson.PHQ_9,
-              alerta: isCrisis,
-              recomendaciones: stepResult.finalJson.recomendaciones,
-            })
-          : undefined;
-
         const officialFolio = serverFolio || localFolio;
         const folioDiffers = Boolean(serverFolio && localFolio && serverFolio !== localFolio);
 
@@ -1238,7 +1636,6 @@ export function ChatPage() {
             folio: officialFolio,
             nivel: serverNivel,
             hasCrisisItem9: item9Score > 0,
-            jsonOutput,
           });
         }
 
@@ -1272,9 +1669,14 @@ export function ChatPage() {
           setStoredUserFolio(userIdOrEmail || "", officialFolio, user?.email);
         }
 
+        const gad7Total = gad7Items.reduce((a, b) => a + b, 0);
+        const phq9Total = phq9Items.reduce((a, b) => a + b, 0);
+
         const updatedState: ScreeningState = {
           ...stepResult.nextState,
           step: "completed",
+          gad7Total,
+          phq9Total,
           folio: officialFolio || undefined,
           nivel: serverNivel,
         };
@@ -1294,12 +1696,34 @@ export function ChatPage() {
         persistSessions(
           updatedSessionsInterim.map((s) => (s.id === activeSession.id ? updatedSessionFinal : s)),
         );
-        if (
-          !isDemoSession &&
-          (serverNivel === "amarillo" || serverNivel === "rojo" || Boolean(nestedData?.bloqueado))
-        ) {
+        console.log("=== RESPUESTA TAMIZAJE ===");
+        console.log("nivel:", serverNivel, "| raw:", nestedData?.nivel);
+        console.log("bloqueado:", nestedData?.bloqueado);
+        console.log("alerta:", nestedData?.alerta);
+        console.log("folio:", officialFolio);
+
+        const debeBloquear =
+          serverNivel === "amarillo" || serverNivel === "rojo" || nestedData?.bloqueado === true;
+
+        if (!isDemoSession && debeBloquear) {
+          console.log(">>> BLOQUEO ACTIVADO <<<");
           setIsBlockedByBackend(true);
+          setIntraSessionRiskBlocked(true);
           setBlockedFolio(officialFolio || null);
+          setBlockedTamizajeSummary({
+            folio: officialFolio || undefined,
+            nivel: serverNivel,
+            gad7Total,
+            phq9Total,
+            item9: item9Score,
+            fecha: getTodayFormattedDate(),
+          });
+        } else {
+          console.log(">>> NO SE BLOQUEA <<<", {
+            isDemoSession,
+            nivel: serverNivel,
+            bloqueado: nestedData?.bloqueado,
+          });
         }
         toast.success("Tamizaje completado con éxito");
 
@@ -1512,6 +1936,25 @@ export function ChatPage() {
                 nuevo. Si necesitas apoyo inmediato, las líneas de ayuda siguen disponibles.
               </p>
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                {(blockedFolio || screeningState.folio || blockedTamizajeSummary?.folio) && (
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-primary/30 bg-white/90 dark:bg-amber-900/50 px-2 py-0.5 font-mono text-primary dark:text-amber-100">
+                    <Ticket className="size-3" />
+                    {blockedFolio || screeningState.folio || blockedTamizajeSummary?.folio}
+                  </span>
+                )}
+
+                {(blockedTamizajeSummary?.nivel || screeningState.nivel) && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 uppercase ${
+                      (blockedTamizajeSummary?.nivel || screeningState.nivel) === "rojo"
+                        ? "border-destructive/40 bg-destructive/15 text-destructive dark:text-red-200"
+                        : "border-amber-400/70 bg-amber-100/80 text-amber-900 dark:bg-amber-900/50 dark:text-amber-100"
+                    }`}
+                  >
+                    Resultado: Nivel {blockedTamizajeSummary?.nivel || screeningState.nivel}
+                  </span>
+                )}
+
                 <span className="inline-flex items-center gap-1 rounded-lg border border-amber-300/80 bg-white/80 dark:bg-amber-900/40 px-2 py-0.5 text-amber-950 dark:text-amber-100">
                   Estado de tu cita:{" "}
                   {blockedCitaStatus === "sin_cita"
@@ -1590,13 +2033,6 @@ export function ChatPage() {
                     SAPTEL 800 472 7835
                   </a>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleResetChat}
-                  className="rounded-lg bg-amber-200/90 dark:bg-amber-800/90 px-2.5 py-1 text-[11px] font-bold text-amber-950 dark:text-amber-50 hover:bg-amber-300 dark:hover:bg-amber-700 transition-colors cursor-pointer"
-                >
-                  Iniciar nuevo tamizaje
-                </button>
               </div>
             </div>
           </div>
@@ -1897,21 +2333,28 @@ export function ChatPage() {
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => navigate({ to: "/citas" })}
+                  onClick={() =>
+                    navigate({
+                      to: "/citas",
+                      search: screeningState.folio ? { folio: screeningState.folio } : {},
+                    })
+                  }
                   className="rounded-xl bg-primary text-xs font-semibold text-primary-foreground gap-1.5 shadow-xs"
                 >
                   <span>Ir a Agenda de Citas</span>
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleResetChat}
-                  className="rounded-xl border-border bg-card text-xs font-semibold text-foreground gap-1.5 shadow-xs hover:bg-muted active:scale-95"
-                >
-                  <RotateCcw className="size-3.5" />
-                  <span>Realizar nuevo tamizaje</span>
-                </Button>
+                {(isDemoSession || !isEffectiveBlocked) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleResetChat}
+                    className="rounded-xl border-border bg-card text-xs font-semibold text-foreground gap-1.5 shadow-xs hover:bg-muted active:scale-95"
+                  >
+                    <RotateCcw className="size-3.5" />
+                    <span>Realizar nuevo tamizaje</span>
+                  </Button>
+                )}
               </div>
               <p className="mt-3 text-xs text-muted-foreground leading-relaxed text-center sm:max-w-md mx-auto">
                 {isEffectiveBlocked

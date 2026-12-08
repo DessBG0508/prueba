@@ -16,6 +16,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { EquilibraBrand } from "@/components/ui/equilibra-brand";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
+import { useAuth } from "@/lib/auth-context";
 import { BRAND } from "@/lib/branding";
 
 export type PsychologistNavSection =
@@ -50,6 +51,18 @@ export function PsychologistSidebar({
   isCollapsed = false,
   onToggleCollapse,
 }: PsychologistSidebarProps) {
+  const { user } = useAuth();
+  const displayName = user?.name || "Psicología TESH";
+  const userInitials = user?.name
+    ? user.name
+        .split(" ")
+        .filter(Boolean)
+        .map((p: string) => p[0])
+        .join("")
+        .slice(0, 2)
+        .toUpperCase()
+    : user?.email?.slice(0, 2).toUpperCase() || "PS";
+
   const navItems = [
     {
       id: "resumen" as PsychologistNavSection,
@@ -205,14 +218,14 @@ export function PsychologistSidebar({
           <div className="flex items-center gap-2.5 rounded-xl bg-muted/40 p-2">
             <Avatar className="size-8.5 rounded-lg border border-border/60">
               <AvatarFallback className="bg-lavender-soft font-bold text-xs text-[#1B198F]">
-                MG
+                {userInitials}
               </AvatarFallback>
             </Avatar>
             <div className="min-w-0 flex-1 truncate">
               <p className="truncate text-xs font-bold leading-tight text-foreground">
-                Dra. Marta Gómez
+                {displayName}
               </p>
-              <p className="truncate text-[10px] text-muted-foreground">Psicóloga • Cubículo 3</p>
+              <p className="truncate text-[10px] text-muted-foreground">Psicólogo • Cubículo 3</p>
             </div>
             <ThemeToggle className="size-7" />
           </div>
@@ -220,7 +233,7 @@ export function PsychologistSidebar({
           <div className="flex flex-col items-center gap-2 py-1">
             <Avatar className="size-8 rounded-lg border border-border/60">
               <AvatarFallback className="bg-lavender-soft font-bold text-[11px] text-[#1B198F]">
-                MG
+                {userInitials}
               </AvatarFallback>
             </Avatar>
             <ThemeToggle className="size-7" />

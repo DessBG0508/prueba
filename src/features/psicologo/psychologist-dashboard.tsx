@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect } from "react";
+import { useCallback, useMemo, useState, useEffect } from "react";
 import {
   Activity,
   ShieldCheck,
@@ -170,60 +170,9 @@ export function PsychologistDashboard() {
   const [contactDialogCase, setContactDialogCase] = useState<CaseSummary | null>(null);
   const [crisisDialogCase, setCrisisDialogCase] = useState<CaseSummary | null>(null);
 
-  const refreshCases = async () => {
-    const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
-    const localCases = isRealSession ? [] : getPsychologistCases();
+  const refreshCases = useCallback(async () => {
     try {
-      // 1. Intentar cargar desde la vista oficial para_psicologo
-      const { data: viewData, error: viewError } = await supabase
-        .from("para_psicologo")
-        .select("*");
-
-      if (!viewError && Array.isArray(viewData)) {
-        const viewCases: CaseSummary[] = viewData.map((p) => {
-          const dateStr = p.ultimo_tamizaje
-            ? new Date(p.ultimo_tamizaje).toLocaleDateString("es-MX", {
-                day: "numeric",
-                month: "short",
-                year: "numeric",
-              })
-            : "Reciente";
-          const nivel = (p.ultimo_nivel?.toLowerCase() || "amarillo") as RiskLevel;
-
-          return {
-            id: p.folio || `case-${p.iniciales}`,
-            initials: p.iniciales || "E.A.",
-            studentName: `Estudiante ${p.iniciales || ""}`.trim(),
-            matricula: p.folio || "TESH",
-            career: p.carrera || "TESH Huixquilucan",
-            semester: p.semestre ? `${p.semestre}º Semestre` : "Semestre no especificado",
-            riskLevel: nivel,
-            status: (p.bloqueado ? "por_contactar" : "atendido") as CaseStatus,
-            summary: `Tamizaje registrado (Folio: ${p.folio || "N/A"}). ${
-              nivel === "rojo" ? "Riesgo alto prioritario." : "En seguimiento."
-            }`,
-            lastCheckIn: dateStr,
-            accompanimentSummary: `Paciente evaluado en tamizaje con folio ${p.folio || "N/A"}.`,
-            phq9: p.phq9_total ?? 0,
-            gad7: p.gad7_total ?? 0,
-            bloqueado: Boolean(p.bloqueado),
-          };
-        });
-
-        if (isRealSession) {
-          setCases(viewCases);
-          return;
-        }
-
-        if (viewCases.length > 0) {
-          const existingIds = new Set(viewCases.map((c) => c.id));
-          const merged = [...viewCases, ...localCases.filter((c) => !existingIds.has(c.id))];
-          setCases(merged);
-          return;
-        }
-      }
-
-      // 2. Fallback a la tabla pacientes
+      // 1. Traer pacientes reales de la BD
       let { data: dbPatients, error } = await supabase
         .from("pacientes")
         .select("*")
@@ -238,8 +187,47 @@ export function PsychologistDashboard() {
         error = fallback.error;
       }
 
-      if (!error && Array.isArray(dbPatients)) {
+      console.log("=== PSICÓLOGO DASHBOARD ===");
+      console.log("pacientes de BD:", dbPatients?.length ?? 0, "| error:", error?.message);
+
+      if (!error && Array.isArray(dbPatients) && dbPatients.length > 0) {
+        // 2. Traer respuestas_tamizaje para obtener niveles y puntajes REALES
+        const pacienteIds = dbPatients.map((p) => p.id);
+        const { data: respuestas } = await supabase
+          .from("respuestas_tamizaje")
+          .select("paciente_id, instrumento, total, nivel, item9")
+          .in("paciente_id", pacienteIds);
+
+        // 3. Traer alertas para contar cuántas tiene cada paciente
+        const { data: alertasData } = await supabase
+          .from("alertas")
+          .select("paciente_id, tipo")
+          .in("paciente_id", pacienteIds);
+
+        console.log("respuestas:", respuestas?.length ?? 0, "| alertas:", alertasData?.length ?? 0);
+
         const dbCases: CaseSummary[] = dbPatients.map((p) => {
+          // Buscar las respuestas de este paciente
+          const respPaciente = (respuestas || []).filter((r) => r.paciente_id === p.id);
+          const phq9Row = respPaciente.find((r) => r.instrumento === "PHQ9");
+          const gad7Row = respPaciente.find((r) => r.instrumento === "GAD7");
+
+          // Nivel real: el más alto entre PHQ-9 y GAD-7
+          const rango: Record<string, number> = { verde: 0, amarillo: 1, rojo: 2 };
+          const niveles = [phq9Row?.nivel, gad7Row?.nivel].filter(Boolean) as string[];
+          const nivelReal =
+            niveles.length > 0
+              ? niveles.reduce(
+                  (max, n) => ((rango[n] ?? 0) >= (rango[max] ?? 0) ? n : max),
+                  niveles[0],
+                )
+              : p.bloqueado
+                ? "amarillo"
+                : "verde";
+
+          // Contar alertas
+          const alertasPaciente = (alertasData || []).filter((a) => a.paciente_id === p.id);
+
           const dateStr = p.fecha_registro
             ? new Date(p.fecha_registro).toLocaleDateString("es-MX", {
                 day: "numeric",
@@ -250,46 +238,37 @@ export function PsychologistDashboard() {
 
           return {
             id: p.id,
-            initials: p.iniciales || "E.A.",
+            initials: p.iniciales || "N/A",
             studentName: `Estudiante ${p.iniciales || ""}`.trim(),
-            matricula: p.folio || "TESH",
+            matricula: p.folio || "EQ-XXXX",
             career: "TESH Huixquilucan",
             semester: p.semestre ? `${p.semestre}º Semestre` : "Semestre no especificado",
-            riskLevel: (p.bloqueado ? "rojo" : "amarillo") as RiskLevel,
+            riskLevel: nivelReal as RiskLevel,
             status: (p.bloqueado ? "por_contactar" : "atendido") as CaseStatus,
-            summary: `Tamizaje registrado (Folio: ${p.folio || "N/A"}). ${
-              p.bloqueado ? "En revisión clínica (bloqueado)." : "Atendido y liberado."
+            summary: `Tamizaje con folio ${p.folio || "N/A"}. Nivel: ${nivelReal}. ${
+              p.bloqueado ? "En revisión (bloqueado)." : "Liberado."
             }`,
             lastCheckIn: dateStr,
-            accompanimentSummary: `Paciente evaluado en tamizaje con folio ${p.folio || "N/A"}.`,
-            phq9: 0,
-            gad7: 0,
+            accompanimentSummary: `Folio ${p.folio || "N/A"} · PHQ-9: ${phq9Row?.total ?? "N/A"} · GAD-7: ${gad7Row?.total ?? "N/A"}`,
+            phq9: phq9Row?.total ?? 0,
+            gad7: gad7Row?.total ?? 0,
             bloqueado: Boolean(p.bloqueado),
+            alertCount: alertasPaciente.length,
           };
         });
 
-        if (isRealSession) {
-          setCases(dbCases);
-          return;
-        }
-
-        if (dbCases.length > 0) {
-          const existingIds = new Set(dbCases.map((c) => c.id));
-          const merged = [...dbCases, ...localCases.filter((c) => !existingIds.has(c.id))];
-          setCases(merged);
-          return;
-        }
+        console.log("casos mapeados:", dbCases.length);
+        setCases(dbCases);
+        return;
+      } else {
+        console.warn("Sin pacientes en BD o error — usando mock data");
       }
     } catch (err) {
-      console.warn("Aviso al consultar pacientes en Supabase:", err);
+      console.error("Error en refreshCases:", err);
     }
-
-    if (isRealSession) {
-      setCases([]);
-    } else {
-      setCases(localCases);
-    }
-  };
+    // Fallback a mock solo si la BD falló completamente
+    setCases(getPsychologistCases());
+  }, []);
 
   const handleLiberarPaciente = async (caseId: string) => {
     const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
@@ -351,7 +330,7 @@ export function PsychologistDashboard() {
     }
   };
 
-  const refreshAppointments = async () => {
+  const refreshAppointments = useCallback(async () => {
     const isRealSession = (await hasRealSupabaseSession()) || isRealUser;
     if (isRealSession) {
       const mapEstado = (estado?: string | null): AppointmentStatus => {
@@ -477,7 +456,7 @@ export function PsychologistDashboard() {
       return;
     }
     setAppointments(getStoredAppointments());
-  };
+  }, [isRealUser]);
 
   useEffect(() => {
     void refreshCases();
@@ -485,7 +464,7 @@ export function PsychologistDashboard() {
     getCanalizaciones({ estado: "pendiente" })
       .then((list) => setPendingCanalizacionesCount(list.length))
       .catch(() => {});
-  }, [isRealUser]);
+  }, [refreshCases, refreshAppointments]);
 
   // Reiniciar a la primera página cuando cambian los filtros
   useEffect(() => {
