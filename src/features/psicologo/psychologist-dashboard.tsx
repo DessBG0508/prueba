@@ -232,6 +232,7 @@ export function PsychologistDashboard() {
 
             return {
               id: p.id,
+              userId: p.user_id ?? undefined,
               initials: p.iniciales || "N/A",
               studentName: `Estudiante ${p.iniciales || ""}`.trim(),
               matricula: p.folio || "EQ-XXXX",
@@ -342,114 +343,24 @@ export function PsychologistDashboard() {
         return "confirmada";
       };
 
-      const parseFecha = (fecha?: string | null): { date: string; timeSlot: string } => {
-        if (!fecha) return { date: "", timeSlot: "Por confirmar" };
-        const date = fecha.slice(0, 10);
-        if (fecha.includes("T") || fecha.includes(" ")) {
-          const parsed = new Date(fecha);
-          if (!Number.isNaN(parsed.getTime())) {
-            const hh = String(parsed.getHours()).padStart(2, "0");
-            const mm = String(parsed.getMinutes()).padStart(2, "0");
-            return { date, timeSlot: `${hh}:${mm}` };
-          }
-        }
-        return { date, timeSlot: "Horario de sesión" };
-      };
-
       try {
-        const [solicitudesRes, sesionesRes] = await Promise.allSettled([
-          getSolicitudesPsicologo(),
-          supabase
-            .from("sesiones")
-            .select("id, estudiante_id, psicologo_id, fecha, estado, modalidad, creado_en")
-            .order("fecha", { ascending: true }),
-        ]);
-
-        const sesionesRows =
-          sesionesRes.status === "fulfilled" && !sesionesRes.value.error
-            ? (sesionesRes.value.data ?? [])
-            : [];
-
-        const patientByUserId = new Map<string, { iniciales?: string; folio?: string }>();
-        if (sesionesRows.length > 0) {
-          const studentIds = Array.from(
-            new Set(
-              sesionesRows
-                .map((row) => row.estudiante_id)
-                .filter((id): id is string => typeof id === "string" && UUID_REGEX.test(id)),
-            ),
-          );
-          if (studentIds.length > 0) {
-            const { data: patientsData } = await supabase
-              .from("pacientes")
-              .select("user_id, iniciales, folio")
-              .in("user_id", studentIds);
-            if (Array.isArray(patientsData)) {
-              for (const p of patientsData) {
-                if (p.user_id) {
-                  patientByUserId.set(p.user_id, {
-                    iniciales: p.iniciales ?? undefined,
-                    folio: p.folio ?? undefined,
-                  });
-                }
-              }
-            }
-          }
-        }
-
-        const mappedSesiones: Appointment[] = sesionesRows.map((row) => {
-          const { date, timeSlot } = parseFecha(row.fecha);
-          const studentInfo = row.estudiante_id
-            ? patientByUserId.get(row.estudiante_id)
-            : undefined;
-          return {
-            id: row.id,
-            date,
-            timeSlot,
-            modality: row.modalidad === "virtual" ? "virtual" : "presencial",
-            psychologistName: "Área de Psicología TESH",
-            psychologistRole: "Psicología Clínica",
-            locationOrLink:
-              row.modalidad === "virtual"
-                ? "Sesión en línea TESH"
-                : "Consultorio 3, Edificio de Bienestar Integral TESH",
-            status: mapEstado(row.estado),
-            createdAt: row.creado_en || row.fecha || new Date().toISOString(),
-            studentName: studentInfo?.iniciales
-              ? `Estudiante ${studentInfo.iniciales}`
-              : "Estudiante",
-            folioTamizaje: studentInfo?.folio,
-            sourceTable: "sesiones",
-          };
-        });
-
-        const solicitudes = solicitudesRes.status === "fulfilled" ? solicitudesRes.value : [];
-        const mappedSolicitudes: Appointment[] = solicitudes.map((s) => ({
-          id: s.id,
+        const solicitudes = await getSolicitudesPsicologo();
+        const mapped: Appointment[] = solicitudes.map((s) => ({
+          id: String(s.id),
           date: s.fecha_cita,
           timeSlot: s.hora_cita,
           modality: "presencial",
-          psychologistName: "Área de Psicología TESH",
+          psychologistName: s.nombre_psicologo || "Área de Psicología TESH",
           psychologistRole: "Psicología Clínica",
           locationOrLink: "Consultorio 3, Edificio de Bienestar Integral TESH",
           status: mapEstado(s.estado),
-          createdAt: s.created_at || new Date().toISOString(),
+          createdAt: s.created_at || s.fecha_solicitud || new Date().toISOString(),
           studentName: s.nombre_estudiante || s.iniciales_estudiante || "Estudiante",
           folioTamizaje: s.folio_tamizaje || s.folio,
-          serviceType: s.tipo_servicio,
-          notes: s.motivo,
-          sourceTable: "solicitudes_cita",
+          notes: s.motivo || undefined,
+          sourceTable: "sesiones",
         }));
-
-        const seenIds = new Set<string>();
-        const merged: Appointment[] = [];
-        for (const apt of [...mappedSesiones, ...mappedSolicitudes]) {
-          if (!seenIds.has(apt.id)) {
-            seenIds.add(apt.id);
-            merged.push(apt);
-          }
-        }
-        setAppointments(merged);
+        setAppointments(mapped);
       } catch {
         setAppointments([]);
       }

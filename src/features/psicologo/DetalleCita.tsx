@@ -39,9 +39,9 @@ export const DetalleCita: React.FC<DetalleCitaProps> = ({
   const [motivoCancelacion, setMotivoCancelacion] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const nivel = cita.nivel_tamizaje || "rojo";
-  const phq9 = cita.puntaje_phq9 ?? 9;
-  const gad7 = cita.puntaje_gad7 ?? 14;
+  const nivel = cita.nivel_tamizaje;
+  const phq9 = cita.puntaje_phq9;
+  const gad7 = cita.puntaje_gad7;
 
   const handleAceptarClick = async () => {
     try {
@@ -184,19 +184,23 @@ export const DetalleCita: React.FC<DetalleCitaProps> = ({
                   ? "bg-rose-100 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300"
                   : nivel === "amarillo"
                     ? "bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
-                    : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                    : nivel === "verde"
+                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                      : "bg-muted text-muted-foreground"
               }`}
             >
-              Nivel {nivel}
+              {nivel ? `Nivel ${nivel}` : "Sin tamizaje"}
             </span>
             <span className="font-semibold text-foreground">
-              PHQ-9: <strong className="text-rose-600">{phq9}/27</strong>
+              PHQ-9: <strong className="text-rose-600">{phq9 ?? "—"}/27</strong>
             </span>
             <span className="font-semibold text-foreground">
-              GAD-7: <strong className="text-amber-600">{gad7}/21</strong>
+              GAD-7: <strong className="text-amber-600">{gad7 ?? "—"}/21</strong>
             </span>
             <span className="text-muted-foreground">
-              Fecha de corte: 18-oct-2026 (Tamizaje institucional)
+              {cita.fecha_solicitud
+                ? `Registro: ${new Date(cita.fecha_solicitud).toLocaleDateString("es-MX")}`
+                : "Tamizaje institucional"}
             </span>
           </div>
         </div>

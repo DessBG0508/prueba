@@ -32,6 +32,10 @@ import {
   getSolicitudesEstudiante,
   crearSolicitudCita,
   cancelarCitaEstudiante,
+  reprogramarCitaEstudiante,
+  getCitasOcupadasPorFecha,
+  getPsicologosDisponibles,
+  normalizarHoraSlot,
 } from "@/features/agenda/agenda-service";
 import type { SolicitudCita } from "@/features/agenda/types";
 import {
@@ -41,28 +45,51 @@ import {
 
 const STORAGE_KEY = "equilibra_citas_v1";
 
-const TIME_SLOTS = [
-  { slot: "09:00 - 09:50", occupied: false },
-  { slot: "10:00 - 10:50", occupied: true },
-  { slot: "11:00 - 11:50", occupied: false },
-  { slot: "12:00 - 12:50", occupied: false },
-  { slot: "14:00 - 14:50", occupied: true },
-  { slot: "15:00 - 15:50", occupied: false },
-  { slot: "16:00 - 16:50", occupied: false },
+const BASE_TIME_SLOTS = [
+  "09:00 - 09:50",
+  "10:00 - 10:50",
+  "11:00 - 11:50",
+  "12:00 - 12:50",
+  "15:00 - 15:50",
+  "16:00 - 16:50",
+  "17:00 - 17:50",
 ];
 
-const PSYCHOLOGISTS = [
+const DEMO_PSYCHOLOGISTS = [
   {
+    id: "psy-001",
     name: "Dra. Marta Gómez",
     role: "Psicóloga clínica y bienestar estudiantil",
     office: "Consultorio 3, Edificio de Bienestar Integral TESH",
   },
   {
+    id: "psy-002",
     name: "Lic. Carlos Fuentes",
     role: "Orientación psicológica y manejo del estrés",
     office: "Consultorio 1, Edificio de Bienestar Integral TESH",
   },
 ];
+
+function getUpcomingWeekdays(count = 7): Array<{ day: string; weekday: string; fullDate: string }> {
+  const result: Array<{ day: string; weekday: string; fullDate: string }> = [];
+  const cursor = new Date();
+  while (result.length < count) {
+    const dow = cursor.getDay();
+    if (dow !== 0 && dow !== 6) {
+      const yyyy = cursor.getFullYear();
+      const mm = String(cursor.getMonth() + 1).padStart(2, "0");
+      const dd = String(cursor.getDate()).padStart(2, "0");
+      const rawWk = cursor.toLocaleDateString("es-MX", { weekday: "short" }).replace(".", "");
+      result.push({
+        day: String(cursor.getDate()),
+        weekday: rawWk.charAt(0).toUpperCase() + rawWk.slice(1, 3),
+        fullDate: `${yyyy}-${mm}-${dd}`,
+      });
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return result;
+}
 
 function formatDateDisplay(dateStr: string) {
   try {
@@ -118,11 +145,28 @@ export function CitasPage() {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingAppointment, setEditingAppointment] = useState<Appointment | null>(null);
 
+  const [availableDays] = useState(() => getUpcomingWeekdays(7));
+  const [psychologistsList, setPsychologistsList] = useState(
+    isRealUser
+      ? [
+          {
+            id: "",
+            name: "Área de Psicología TESH",
+            role: "Psicología clínica y bienestar estudiantil",
+            office: "Consultorio 3, Edificio de Bienestar Integral TESH",
+          },
+        ]
+      : DEMO_PSYCHOLOGISTS,
+  );
+  const [modalOccupiedHours, setModalOccupiedHours] = useState<string[]>([]);
+
   // Form State
-  const [selectedDate, setSelectedDate] = useState<string>("2026-09-28");
+  const [selectedDate, setSelectedDate] = useState<string>(() => availableDays[0]?.fullDate || "");
   const [selectedSlot, setSelectedSlot] = useState<string>("11:00 - 11:50");
   const [selectedModality, setSelectedModality] = useState<AppointmentModality>("presencial");
-  const [selectedPsychologist, setSelectedPsychologist] = useState<string>("Dra. Marta Gómez");
+  const [selectedPsychologist, setSelectedPsychologist] = useState<string>(() =>
+    isRealUser ? "Área de Psicología TESH" : "Dra. Marta Gómez",
+  );
   const [folioTamizaje, setFolioTamizaje] = useState<string>("");
   const [selectedServiceType, setSelectedServiceType] = useState<string>("TERAPIA PSICOLÓGICA");
   const [selectedSex, setSelectedSex] = useState<string>("");
@@ -143,6 +187,46 @@ export function CitasPage() {
       console.error("Error al persistir citas", e);
     }
   }, [appointments, isRealUser]);
+
+  useEffect(() => {
+    if (!isRealUser) return;
+    let active = true;
+    getPsicologosDisponibles()
+      .then((list) => {
+        if (!active || list.length === 0) return;
+        const mapped = list.map((p) => ({
+          id: p.id,
+          name: p.nombre,
+          role: p.role,
+          office: p.office,
+        }));
+        setPsychologistsList(mapped);
+        setSelectedPsychologist(mapped[0]!.name);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isRealUser]);
+
+  useEffect(() => {
+    if (!isFormOpen || !selectedDate) {
+      setModalOccupiedHours([]);
+      return;
+    }
+    let active = true;
+    const psychId = psychologistsList.find((p) => p.name === selectedPsychologist)?.id;
+    getCitasOcupadasPorFecha(selectedDate, psychId || undefined)
+      .then((hours) => {
+        if (active) setModalOccupiedHours(hours);
+      })
+      .catch(() => {
+        if (active) setModalOccupiedHours([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isFormOpen, selectedDate, selectedPsychologist, psychologistsList]);
 
   // Estados del Flujo Oficial PB-009 (Canva)
   const [activeTab, setActiveTab] = useState<"pb009_solicitud" | "historial">("pb009_solicitud");
@@ -331,12 +415,17 @@ export function CitasPage() {
     try {
       const activeFolio =
         savedFolio || getStoredUserFolio(user?.id, user?.email) || user?.matricula || "EQ-9374";
+      const primaryPsych = psychologistsList[0];
 
       const res = await crearSolicitudCita({
         folio: activeFolio,
         user_id: user?.id || "demo-student",
-        psicologo_id: isRealUser ? null : "psy-001",
-        nombre_psicologo: "Dra. Marta Gómez",
+        psicologo_id: primaryPsych?.id || null,
+        nombre_psicologo: primaryPsych?.name || "Área de Psicología TESH",
+        nombre_estudiante: user?.name,
+        matricula: user?.matricula,
+        carrera_estudiante: user?.carrera,
+        semestre_estudiante: user?.semestre,
         iniciales_estudiante: user?.name ? user.name.slice(0, 2).toUpperCase() : "D.B.",
         fecha_cita: pbFecha,
         hora_cita: pbHora,
@@ -393,10 +482,10 @@ export function CitasPage() {
     if (blocked) return;
 
     setEditingAppointment(null);
-    setSelectedDate("2026-09-28");
+    setSelectedDate(availableDays[0]?.fullDate || new Date().toISOString().slice(0, 10));
     setSelectedSlot("11:00 - 11:50");
     setSelectedModality("presencial");
-    setSelectedPsychologist("Dra. Marta Gómez");
+    setSelectedPsychologist(psychologistsList[0]?.name || "Área de Psicología TESH");
     setSelectedServiceType("TERAPIA PSICOLÓGICA");
     setSelectedSex("");
     setSelectedSemestre("");
@@ -428,10 +517,12 @@ export function CitasPage() {
     if (blocked) return;
 
     setEditingAppointment(apt);
-    setSelectedDate(apt.date);
-    setSelectedSlot(apt.timeSlot);
+    setSelectedDate(apt.date || availableDays[0]?.fullDate || "");
+    setSelectedSlot(
+      BASE_TIME_SLOTS.find((s) => s.startsWith(apt.timeSlot.slice(0, 5))) || "11:00 - 11:50",
+    );
     setSelectedModality("presencial");
-    setSelectedPsychologist(apt.psychologistName);
+    setSelectedPsychologist(apt.psychologistName || psychologistsList[0]?.name || "");
     setFolioTamizaje(apt.folio_tamizaje || apt.folioTamizaje || "");
     setSelectedServiceType(apt.serviceType || "TERAPIA PSICOLÓGICA");
     setIsFormOpen(true);
@@ -452,29 +543,55 @@ export function CitasPage() {
       return;
     }
 
-    const defaultPsych = PSYCHOLOGISTS[0]!;
-    const psychInfo = PSYCHOLOGISTS.find((p) => p.name === selectedPsychologist) ?? defaultPsych;
+    const defaultPsych = psychologistsList[0]!;
+    const psychInfo =
+      psychologistsList.find((p) => p.name === selectedPsychologist) ?? defaultPsych;
     const location = psychInfo.office;
 
     const cleanedFolio = folioTamizaje.trim() ? folioTamizaje.trim().toUpperCase() : undefined;
 
     if (isRealUser) {
-      const res = await crearSolicitudCita({
-        folio:
-          cleanedFolio || getStoredUserFolio(user?.id, user?.email) || user?.matricula || "EQ-0000",
-        user_id: user?.id || "",
-        psicologo_id: null,
-        nombre_psicologo: psychInfo.name,
-        iniciales_estudiante: user?.name ? user.name.slice(0, 2).toUpperCase() : "E.T.",
-        fecha_cita: selectedDate,
-        hora_cita: selectedSlot.slice(0, 5),
-        modalidad: "presencial",
-        estado: "pendiente",
-        motivo: `${selectedServiceType} (${psychInfo.name})`,
-      });
-      if (!res.ok) {
-        toast.error(res.error || "No fue posible registrar la cita en Supabase.");
-        return;
+      if (
+        editingAppointment &&
+        (editingAppointment.status === "pendiente" || editingAppointment.status === "confirmada")
+      ) {
+        const res = await reprogramarCitaEstudiante({
+          citaId: editingAppointment.id,
+          nuevaFecha: selectedDate,
+          nuevaHora: selectedSlot.slice(0, 5),
+          psicologoId: psychInfo.id || null,
+          motivo: `${selectedServiceType} (${psychInfo.name})`,
+        });
+        if (!res.ok) {
+          toast.error(res.error || "No fue posible reprogramar la cita en Supabase.");
+          return;
+        }
+      } else {
+        const res = await crearSolicitudCita({
+          folio:
+            cleanedFolio ||
+            getStoredUserFolio(user?.id, user?.email) ||
+            user?.matricula ||
+            "EQ-0000",
+          user_id: user?.id || "",
+          psicologo_id: psychInfo.id || null,
+          nombre_psicologo: psychInfo.name,
+          nombre_estudiante: user?.name,
+          matricula: user?.matricula,
+          carrera_estudiante: user?.carrera,
+          semestre_estudiante: selectedSemestre || user?.semestre,
+          tipo_atencion: selectedServiceType,
+          iniciales_estudiante: user?.name ? user.name.slice(0, 2).toUpperCase() : "E.T.",
+          fecha_cita: selectedDate,
+          hora_cita: selectedSlot.slice(0, 5),
+          modalidad: "presencial",
+          estado: "pendiente",
+          motivo: `${selectedServiceType} (${psychInfo.name})`,
+        });
+        if (!res.ok) {
+          toast.error(res.error || "No fue posible registrar la cita en Supabase.");
+          return;
+        }
       }
       await cargarCitasPb();
       setIsFormOpen(false);
@@ -557,17 +674,6 @@ export function CitasPage() {
       description: "No pasa nada, puedes reagendar cuando quieras.",
     });
   };
-
-  // Generador de días del mes actual para el selector (Septiembre 2026, días 22 a 30)
-  const availableDays = [
-    { day: "22", weekday: "Mar", fullDate: "2026-09-22" },
-    { day: "23", weekday: "Mié", fullDate: "2026-09-23" },
-    { day: "24", weekday: "Jue", fullDate: "2026-09-24" },
-    { day: "25", weekday: "Vie", fullDate: "2026-09-25" },
-    { day: "28", weekday: "Lun", fullDate: "2026-09-28" },
-    { day: "29", weekday: "Mar", fullDate: "2026-09-29" },
-    { day: "30", weekday: "Mié", fullDate: "2026-09-30" },
-  ];
 
   return (
     <PageShell>
@@ -678,8 +784,8 @@ export function CitasPage() {
                   user?.matricula ||
                   "EQ-9374"
                 }
-                psicologoId={isRealUser ? undefined : "psy-001"}
-                nombrePsicologo={isRealUser ? "Área de Psicología TESH" : "Dra. Marta Gómez"}
+                psicologoId={psychologistsList[0]?.id || undefined}
+                nombrePsicologo={psychologistsList[0]?.name || "Área de Psicología TESH"}
                 fechaPrevia={pbFecha}
                 horaPrevia={pbHora}
                 onSelectSlot={handleSelectSlotPb}
@@ -690,7 +796,7 @@ export function CitasPage() {
               <FormularioSolicitud
                 fechaCita={pbFecha}
                 horaCita={pbHora}
-                nombrePsicologo={isRealUser ? "Área de Psicología TESH" : "Dra. Marta Gómez"}
+                nombrePsicologo={psychologistsList[0]?.name || "Área de Psicología TESH"}
                 onSubmit={handleSubmitSolicitudPb}
                 onCancel={() => setPbEtapa("calendario")}
                 isSubmitting={isSubmittingPb}
@@ -1033,10 +1139,10 @@ export function CitasPage() {
               </div>
             </div>
 
-            {/* 1. Selector de fecha (Septiembre 2026) */}
+            {/* 1. Selector de fecha */}
             <div className="space-y-2">
               <label className="text-xs font-bold uppercase text-muted-foreground tracking-wider">
-                1. Fecha disponible (Septiembre 2026)
+                1. Fecha disponible (próximos días hábiles)
               </label>
               <div className="grid grid-cols-4 gap-2 sm:grid-cols-7">
                 {availableDays.map((item) => {
@@ -1066,7 +1172,8 @@ export function CitasPage() {
                 2. Horario disponible (Sesión de 50 min)
               </label>
               <div className="grid grid-cols-2 gap-2">
-                {TIME_SLOTS.map(({ slot, occupied }) => {
+                {BASE_TIME_SLOTS.map((slot) => {
+                  const occupied = modalOccupiedHours.includes(normalizarHoraSlot(slot));
                   const isSelected = selectedSlot === slot;
                   return (
                     <button
@@ -1122,11 +1229,11 @@ export function CitasPage() {
                 4. Especialista disponible
               </label>
               <div className="space-y-2">
-                {PSYCHOLOGISTS.map((p) => {
+                {psychologistsList.map((p) => {
                   const isSelected = selectedPsychologist === p.name;
                   return (
                     <button
-                      key={p.name}
+                      key={p.id || p.name}
                       type="button"
                       onClick={() => setSelectedPsychologist(p.name)}
                       className={`w-full rounded-xl p-3 text-left transition-all ${

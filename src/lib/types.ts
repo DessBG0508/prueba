@@ -62,6 +62,7 @@ export interface ClinicalNote {
 
 export interface CaseSummary {
   id: string;
+  userId?: string;
   initials: string;
   studentName?: string;
   matricula?: string;

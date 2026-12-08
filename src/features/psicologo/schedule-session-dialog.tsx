@@ -131,10 +131,14 @@ export function ScheduleSessionDialog({
         const horaInicio = timeSlot.slice(0, 5);
         const res = await crearSolicitudCita({
           folio,
-          user_id: realPsyId || user?.id || "",
+          user_id: caseItem.userId || caseItem.id,
+          case_id: caseItem.id,
           psicologo_id: realPsyId,
           nombre_psicologo: user?.name || "Psicología TESH",
           iniciales_estudiante: caseItem.initials,
+          nombre_estudiante: caseItem.studentName,
+          carrera_estudiante: caseItem.career,
+          semestre_estudiante: caseItem.semester,
           fecha_cita: date,
           hora_cita: horaInicio,
           modalidad: "presencial",
@@ -230,7 +234,7 @@ export function ScheduleSessionDialog({
                   type="date"
                   value={date}
                   onChange={(e) => setDate(e.target.value)}
-                  min="2026-09-22"
+                  min={new Date().toISOString().slice(0, 10)}
                   className="rounded-xl border-border bg-background text-xs"
                   required
                 />

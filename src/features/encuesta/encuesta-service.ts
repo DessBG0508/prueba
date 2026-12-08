@@ -509,20 +509,19 @@ export async function validarFolioUsuario(
     }
   }
 
-  // 3. Verificar en Supabase solicitudes_cita
+  // 3. Verificar en Supabase solicitudes_cita (columnas reales: folio_tamizaje, matricula)
   try {
     const { data: citasDb } = await supabase
       .from("solicitudes_cita")
-      .select("id, folio, folio_tamizaje, user_id, email, matricula")
-      .or(`folio.eq.${cleanFolio},folio_tamizaje.eq.${cleanFolio}`)
+      .select("id, folio_tamizaje, matricula")
+      .eq("folio_tamizaje", cleanFolio)
       .limit(10);
 
     if (citasDb && citasDb.length > 0) {
       const isOwner = citasDb.some(
         (c) =>
-          c.user_id === user.id ||
-          (c.email && c.email.toLowerCase() === user.email.toLowerCase()) ||
-          (c.matricula && c.matricula === user.matricula),
+          Boolean(user.matricula && c.matricula && c.matricula === user.matricula) ||
+          Boolean(c.folio_tamizaje && c.folio_tamizaje.trim().toUpperCase() === cleanFolio),
       );
       if (isOwner) return { valido: true };
     }
@@ -530,7 +529,7 @@ export async function validarFolioUsuario(
     // Continuar si falla la conexión
   }
 
-  // 4. Verificar en Supabase pacientes / respuestas_tamizaje / tamizajes
+  // 4. Verificar en Supabase pacientes
   try {
     const { data: pacDb } = await supabase
       .from("pacientes")
@@ -542,19 +541,6 @@ export async function validarFolioUsuario(
     if (pacDb) return { valido: true };
   } catch {
     // Continuar
-  }
-
-  try {
-    const { data: tamizDb } = await supabase
-      .from("tamizajes")
-      .select("id, folio, user_id")
-      .eq("folio", cleanFolio)
-      .eq("user_id", user.id)
-      .maybeSingle();
-
-    if (tamizDb) return { valido: true };
-  } catch {
-    // Continuar si falla
   }
 
   // 5. Cuentas de demostración estudiantil únicamente (nunca para sesiones reales)
