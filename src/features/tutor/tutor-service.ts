@@ -27,6 +27,49 @@ export const TESH_TUTORIAS_CARRERAS = TESH_CAREERS;
 
 export const TESH_PERIODOS_SUGERIDOS = ["2026-1", "2026-2", "2027-1", "2027-2"] as const;
 
+export interface PeriodoParityInfo {
+  periodo: string;
+  term: "1" | "2" | "custom";
+  parity: "par" | "impar" | "todos";
+  label: string;
+  monthsLabel: string;
+  semestres: string[];
+}
+
+export function getPeriodoParityInfo(periodo: string): PeriodoParityInfo {
+  const clean = periodo.trim();
+  const match = clean.match(/^(\d{4})-(1|2)$/);
+  if (!match) {
+    return {
+      periodo: clean,
+      term: "custom",
+      parity: "todos",
+      label: "Todos los semestres (1º–9º)",
+      monthsLabel: "Periodo personalizado",
+      semestres: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
+    };
+  }
+  const term = match[2] as "1" | "2";
+  if (term === "1") {
+    return {
+      periodo: clean,
+      term: "1",
+      parity: "par",
+      label: "Semestres pares (2º, 4º, 6º, 8º)",
+      monthsLabel: "Febrero / Marzo – Julio",
+      semestres: ["2", "4", "6", "8"],
+    };
+  }
+  return {
+    periodo: clean,
+    term: "2",
+    parity: "impar",
+    label: "Semestres impares (1º, 3º, 5º, 7º, 9º)",
+    monthsLabel: "Agosto – Enero",
+    semestres: ["1", "3", "5", "7", "9"],
+  };
+}
+
 export function getPreviousPeriodo(periodo: string): string {
   const match = periodo.trim().match(/^(\d{4})-(1|2)$/);
   if (!match) return "2026-1";
@@ -164,8 +207,8 @@ const SEED_TUTORES_GRUPO: TutorGrupoAssignment[] = [
   },
   {
     id: "tg-demo-601",
-    tutor_id: "demo-tutor-carlos",
-    tutor_nombre: "Mtro. Carlos Mendoza",
+    tutor_id: "demo-tutor-hector",
+    tutor_nombre: "Mtro. Héctor Ramírez",
     carrera: "Ing. en Sistemas Computacionales",
     grupo: "601",
     semestre: "6",
@@ -941,29 +984,70 @@ export async function getTutorGroupAssignments(
 }
 
 /**
- * Desactiva asignaciones anteriores (activo = false) para la misma combinación carrera + grupo + semestre
+ * Desactiva asignaciones anteriores (activo = false) para la misma combinación carrera + grupo (+ periodo)
  */
 async function deactivatePriorAssignmentsForGroup(params: {
   carrera: string;
   grupo: string;
-  semestre: string;
+  semestre?: string;
+  periodo?: string;
+  excludeTutorId?: string;
 }): Promise<void> {
   try {
-    await supabase
+    let q = supabase
       .from("tutores_grupo")
       .update({ activo: false })
       .eq("carrera", params.carrera)
       .eq("grupo", params.grupo)
-      .eq("semestre", params.semestre)
       .eq("activo", true);
+
+    if (params.periodo) {
+      q = q.eq("periodo", params.periodo);
+    }
+    if (params.excludeTutorId && UUID_REGEX.test(params.excludeTutorId)) {
+      q = q.neq("tutor_id", params.excludeTutorId);
+    }
+
+    await q;
   } catch {
     // Continuar con sincronización local
   }
 }
 
 /**
- * Asignar tutor a carrera + grupo + semestre (INSERT en tutores_grupo)
- * Automáticamente desactiva asignaciones anteriores del mismo carrera+grupo+semestre.
+ * Verifica si un tutor ya está asignado activamente a otro grupo distinto dentro del mismo periodo.
+ * Regla institucional: 1 tutor = máximo 1 grupo activo por periodo.
+ */
+async function findTutorActiveGroupConflict(params: {
+  tutorId: string;
+  periodo: string;
+  excludeGroup?: { carrera: string; grupo: string };
+  excludeAssignmentId?: string;
+}): Promise<TutorGrupoAssignment | null> {
+  const periodAssignments = await getTutorGroupAssignmentsByPeriod(params.periodo);
+  const excludeCarrera = params.excludeGroup ? normalizeCareerKey(params.excludeGroup.carrera) : "";
+  const excludeGrupo = params.excludeGroup ? normalizeText(params.excludeGroup.grupo) : "";
+
+  return (
+    periodAssignments.find((row) => {
+      if (row.activo === false) return false;
+      if (row.tutor_id !== params.tutorId) return false;
+      if (params.excludeAssignmentId && row.id === params.excludeAssignmentId) return false;
+      if (params.excludeGroup) {
+        const sameGroup =
+          normalizeCareerKey(row.carrera) === excludeCarrera &&
+          normalizeText(row.grupo) === excludeGrupo;
+        if (sameGroup) return false;
+      }
+      return true;
+    }) || null
+  );
+}
+
+/**
+ * Asignar tutor a carrera + grupo + semestre (UPSERT idempotente en tutores_grupo)
+ * Automáticamente desactiva asignaciones anteriores del mismo carrera+grupo+periodo.
+ * Impide asignar a un tutor si ya tiene otro grupo activo en el mismo periodo.
  */
 export async function assignTutorToGroup(input: {
   tutor_id: string;
@@ -981,6 +1065,18 @@ export async function assignTutorToGroup(input: {
 
   if (!input.tutor_id || !cleanCarrera || !cleanGrupo || !cleanSemestre) {
     return { ok: false, error: "Selecciona tutor, carrera, semestre y grupo." };
+  }
+
+  const tutorConflict = await findTutorActiveGroupConflict({
+    tutorId: input.tutor_id,
+    periodo: cleanPeriodo,
+    excludeGroup: { carrera: cleanCarrera, grupo: cleanGrupo },
+  });
+  if (tutorConflict) {
+    return {
+      ok: false,
+      error: `${input.tutor_nombre || tutorConflict.tutor_nombre || "Este tutor"} ya tiene asignado el grupo ${tutorConflict.grupo} (${tutorConflict.carrera}) en ${cleanPeriodo}. No se puede repetir tutor en dos grupos del mismo periodo.`,
+    };
   }
 
   const localRecord: TutorGrupoAssignment = {
@@ -1001,6 +1097,8 @@ export async function assignTutorToGroup(input: {
         carrera: cleanCarrera,
         grupo: cleanGrupo,
         semestre: cleanSemestre,
+        periodo: cleanPeriodo,
+        excludeTutorId: input.tutor_id,
       });
 
       const fullPayload: Record<string, unknown> = {
@@ -1014,7 +1112,7 @@ export async function assignTutorToGroup(input: {
 
       let { data, error } = await supabase
         .from("tutores_grupo")
-        .insert(fullPayload)
+        .upsert(fullPayload, { onConflict: "tutor_id,carrera,grupo,periodo" })
         .select()
         .single();
 
@@ -1102,6 +1200,43 @@ export async function saveBulkTutorAssignments(input: {
     };
   }
 
+  // Regla: no se puede repetir el mismo tutor en más de un grupo dentro del mismo periodo
+  const seenTutorsInBatch = new Map<string, { carrera: string; grupo: string }>();
+  for (const item of validItems) {
+    const tId = item.tutor_id.trim();
+    const prev = seenTutorsInBatch.get(tId);
+    if (prev) {
+      return {
+        ok: false,
+        savedCount: 0,
+        error: `${item.tutor_nombre || "Un tutor"} está seleccionado en más de un grupo (${prev.grupo} y ${item.grupo.trim()}). Cada tutor solo puede tener un grupo asignado por periodo.`,
+      };
+    }
+    seenTutorsInBatch.set(tId, { carrera: item.carrera.trim(), grupo: item.grupo.trim() });
+  }
+
+  const batchGroupKeys = new Set(
+    validItems.map((i) => `${normalizeCareerKey(i.carrera)}|${normalizeText(i.grupo)}`),
+  );
+  const currentActiveInPeriod = (await getTutorGroupAssignmentsByPeriod(cleanPeriodo)).filter(
+    (a) => a.activo !== false,
+  );
+  for (const item of validItems) {
+    const tId = item.tutor_id.trim();
+    const outsideConflict = currentActiveInPeriod.find((existing) => {
+      if (existing.tutor_id !== tId) return false;
+      const gKey = `${normalizeCareerKey(existing.carrera)}|${normalizeText(existing.grupo)}`;
+      return !batchGroupKeys.has(gKey);
+    });
+    if (outsideConflict) {
+      return {
+        ok: false,
+        savedCount: 0,
+        error: `${item.tutor_nombre || outsideConflict.tutor_nombre || "El tutor seleccionado"} ya está asignado al grupo ${outsideConflict.grupo} (${outsideConflict.carrera}) en ${cleanPeriodo}. Desactiva o cambia primero esa asignación antes de asignarlo a ${item.grupo.trim()}.`,
+      };
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const newRecords: TutorGrupoAssignment[] = validItems.map((item, idx) => ({
     id: `tg-${Date.now().toString(36)}-${idx}`,
@@ -1132,20 +1267,42 @@ export async function saveBulkTutorAssignments(input: {
             carrera: item.carrera.trim(),
             grupo: item.grupo.trim(),
             semestre: item.semestre.trim(),
+            periodo: cleanPeriodo,
+            excludeTutorId: item.tutor_id.trim(),
           }),
         ),
       );
 
-      const bulkPayload = dbItems.map((item) => ({
-        tutor_id: item.tutor_id.trim(),
-        carrera: item.carrera.trim(),
-        grupo: item.grupo.trim(),
-        semestre: item.semestre.trim(),
-        periodo: cleanPeriodo,
-        activo: true,
-      }));
+      // Deduplicar por clave única (tutor_id, carrera, grupo, periodo) antes del upsert
+      const uniqueBulkMap = new Map<
+        string,
+        {
+          tutor_id: string;
+          carrera: string;
+          grupo: string;
+          semestre: string;
+          periodo: string;
+          activo: boolean;
+        }
+      >();
+      for (const item of dbItems) {
+        const rowObj = {
+          tutor_id: item.tutor_id.trim(),
+          carrera: item.carrera.trim(),
+          grupo: item.grupo.trim(),
+          semestre: item.semestre.trim(),
+          periodo: cleanPeriodo,
+          activo: true,
+        };
+        const uKey = `${rowObj.tutor_id}|${rowObj.carrera.toLowerCase()}|${rowObj.grupo.toLowerCase()}|${rowObj.periodo}`;
+        uniqueBulkMap.set(uKey, rowObj);
+      }
+      const bulkPayload = Array.from(uniqueBulkMap.values());
 
-      let { data, error } = await supabase.from("tutores_grupo").insert(bulkPayload).select();
+      let { data, error } = await supabase
+        .from("tutores_grupo")
+        .upsert(bulkPayload, { onConflict: "tutor_id,carrera,grupo,periodo" })
+        .select();
 
       if (error && error.message.toLowerCase().includes("periodo")) {
         const fallbackPayload = bulkPayload.map(({ periodo: _p, ...rest }) => {
@@ -1245,12 +1402,14 @@ export async function copyTutorAssignmentsFromPreviousPeriod(input: {
   const activeSource = sourceRowsAll.filter((a) => a.activo !== false);
   const baseRows = activeSource.length > 0 ? activeSource : sourceRowsAll;
 
-  // Deduplicar por carrera+semestre+grupo tomando la más reciente
+  // Deduplicar por carrera+semestre+grupo y también por tutor_id (1 tutor = 1 grupo por periodo)
   const uniqueMap = new Map<string, TutorGrupoAssignment>();
+  const seenTutorIds = new Set<string>();
   for (const row of baseRows) {
     const k = `${normalizeText(row.carrera)}|${normalizeSemestre(row.semestre)}|${normalizeText(row.grupo)}`;
-    if (!uniqueMap.has(k)) {
+    if (!uniqueMap.has(k) && !seenTutorIds.has(row.tutor_id)) {
       uniqueMap.set(k, row);
+      seenTutorIds.add(row.tutor_id);
     }
   }
   const toCopy = Array.from(uniqueMap.values());
@@ -1325,11 +1484,86 @@ export async function updateTutorAssignment(input: {
     return { ok: false, error: "ID de asignación inválido para Supabase." };
   }
 
+  // Validar unicidad de tutor por periodo antes de guardar cambios o reactivar
+  const allAssignments = await getAllTutorGroupAssignments();
+  const targetRow = allAssignments.find((a) => a.id === input.id);
+  const nextTutorId = input.tutor_id || targetRow?.tutor_id;
+  const willBeActive = input.activo !== undefined ? input.activo : targetRow?.activo !== false;
+
+  if (targetRow && nextTutorId && willBeActive) {
+    const conflict = await findTutorActiveGroupConflict({
+      tutorId: nextTutorId,
+      periodo: targetRow.periodo || "2026-2",
+      excludeGroup: { carrera: targetRow.carrera, grupo: targetRow.grupo },
+      excludeAssignmentId: targetRow.id,
+    });
+    if (conflict) {
+      return {
+        ok: false,
+        error: `${input.tutor_nombre || conflict.tutor_nombre || "Este tutor"} ya tiene asignado el grupo ${conflict.grupo} (${conflict.carrera}) en ${targetRow.periodo || "2026-2"}. Cada tutor solo puede tener un grupo activo por periodo.`,
+      };
+    }
+  }
+
   if (UUID_REGEX.test(input.id)) {
     try {
       const payload: Record<string, unknown> = {};
       if (input.tutor_id && UUID_REGEX.test(input.tutor_id)) payload.tutor_id = input.tutor_id;
       if (input.activo !== undefined) payload.activo = input.activo;
+
+      const { data: currentRow } = await supabase
+        .from("tutores_grupo")
+        .select("id, tutor_id, carrera, grupo, semestre, periodo")
+        .eq("id", input.id)
+        .maybeSingle();
+
+      if (currentRow && willBeActive) {
+        const effectiveTutorForRow =
+          input.tutor_id && UUID_REGEX.test(input.tutor_id)
+            ? input.tutor_id
+            : String(currentRow.tutor_id || "");
+
+        await deactivatePriorAssignmentsForGroup({
+          carrera: String(currentRow.carrera || ""),
+          grupo: String(currentRow.grupo || ""),
+          semestre: String(currentRow.semestre || ""),
+          periodo: currentRow.periodo ? String(currentRow.periodo) : undefined,
+          excludeTutorId: effectiveTutorForRow,
+        });
+      }
+
+      if (input.tutor_id && UUID_REGEX.test(input.tutor_id) && currentRow) {
+        let existingTargetQuery = supabase
+          .from("tutores_grupo")
+          .select("id")
+          .eq("tutor_id", input.tutor_id)
+          .eq("carrera", currentRow.carrera)
+          .eq("grupo", currentRow.grupo)
+          .neq("id", input.id);
+
+        if (currentRow.periodo) {
+          existingTargetQuery = existingTargetQuery.eq("periodo", currentRow.periodo);
+        }
+
+        const { data: conflictRow } = await existingTargetQuery.maybeSingle();
+
+        if (conflictRow?.id) {
+          // Ya existe una fila para (nuevo tutor, carrera, grupo, periodo): reactivar esa y desactivar la actual
+          const { error: actErr } = await supabase
+            .from("tutores_grupo")
+            .update({ activo: input.activo ?? true, semestre: currentRow.semestre })
+            .eq("id", conflictRow.id);
+          if (actErr) return { ok: false, error: actErr.message };
+
+          const { error: deactErr } = await supabase
+            .from("tutores_grupo")
+            .update({ activo: false })
+            .eq("id", input.id);
+          if (deactErr) return { ok: false, error: deactErr.message };
+
+          if (isRealSession) return { ok: true };
+        }
+      }
 
       if (Object.keys(payload).length > 0) {
         const { error } = await supabase.from("tutores_grupo").update(payload).eq("id", input.id);
@@ -1479,6 +1713,230 @@ export async function updateStudentAcademicGroup(input: {
   }
 
   return { ok: true };
+}
+
+export interface StudentPromotionItem {
+  studentId: string;
+  nombre: string;
+  matricula: string;
+  carrera: string;
+  currentSemestre: number;
+  currentGrupo: string;
+  nextSemestre: number;
+  nextGrupo: string;
+  eligible: boolean;
+  skipReason?: string;
+}
+
+export interface StudentPromotionPreview {
+  targetPeriodo: string;
+  parityInfo: PeriodoParityInfo;
+  eligibleItems: StudentPromotionItem[];
+  skippedItems: StudentPromotionItem[];
+}
+
+/**
+ * Calcula qué estudiantes deben avanzar al siguiente semestre (semestre + 1 y grupo N0X -> (N+1)0X)
+ * según la paridad del periodo destino:
+ * - Periodo YYYY-1 (Feb/Mar–Jul): semestres pares (2,4,6,8) -> avanza solo alumnos en 1,3,5,7
+ * - Periodo YYYY-2 (Ago–Ene): semestres impares (1,3,5,7,9) -> avanza solo alumnos en 2,4,6,8
+ * Excluye PA y 9º semestre, y evita dobles promociones si el alumno ya está en la paridad destino.
+ */
+export async function previewStudentSemesterPromotion(
+  targetPeriodo: string,
+): Promise<StudentPromotionPreview> {
+  const parityInfo = getPeriodoParityInfo(targetPeriodo);
+  const students = await getAllStudentsForDirectivo();
+  const eligibleItems: StudentPromotionItem[] = [];
+  const skippedItems: StudentPromotionItem[] = [];
+
+  for (const st of students) {
+    const currentSem = parseSemestreInt(st.semestre);
+    const currentGrupo = st.grupo.trim();
+    const isPA =
+      normalizeText(st.carrera) === "pa" ||
+      normalizeText(currentGrupo) === "pa" ||
+      normalizeText(st.carrera) === "sin asignar";
+
+    if (isPA) {
+      skippedItems.push({
+        studentId: st.id,
+        nombre: st.nombre,
+        matricula: st.matricula,
+        carrera: st.carrera,
+        currentSemestre: currentSem,
+        currentGrupo,
+        nextSemestre: currentSem,
+        nextGrupo: currentGrupo,
+        eligible: false,
+        skipReason: currentGrupo.toUpperCase() === "PA" ? "Programa PA" : "Sin carrera asignada",
+      });
+      continue;
+    }
+
+    if (currentSem >= 9) {
+      skippedItems.push({
+        studentId: st.id,
+        nombre: st.nombre,
+        matricula: st.matricula,
+        carrera: st.carrera,
+        currentSemestre: currentSem,
+        currentGrupo,
+        nextSemestre: currentSem,
+        nextGrupo: currentGrupo,
+        eligible: false,
+        skipReason: "Ya cursa 9º semestre",
+      });
+      continue;
+    }
+
+    if (parityInfo.parity === "par" && currentSem % 2 === 0) {
+      skippedItems.push({
+        studentId: st.id,
+        nombre: st.nombre,
+        matricula: st.matricula,
+        carrera: st.carrera,
+        currentSemestre: currentSem,
+        currentGrupo,
+        nextSemestre: currentSem,
+        nextGrupo: currentGrupo,
+        eligible: false,
+        skipReason: "Ya está en semestre par",
+      });
+      continue;
+    }
+
+    if (parityInfo.parity === "impar" && currentSem % 2 === 1) {
+      skippedItems.push({
+        studentId: st.id,
+        nombre: st.nombre,
+        matricula: st.matricula,
+        carrera: st.carrera,
+        currentSemestre: currentSem,
+        currentGrupo,
+        nextSemestre: currentSem,
+        nextGrupo: currentGrupo,
+        eligible: false,
+        skipReason: "Ya está en semestre impar",
+      });
+      continue;
+    }
+
+    const nextSem = currentSem + 1;
+    const grpMatch = currentGrupo.match(new RegExp(`^${currentSem}(\\d{2})$`));
+    const nextGrupo = grpMatch ? `${nextSem}${grpMatch[1]}` : currentGrupo;
+
+    eligibleItems.push({
+      studentId: st.id,
+      nombre: st.nombre,
+      matricula: st.matricula,
+      carrera: st.carrera,
+      currentSemestre: currentSem,
+      currentGrupo,
+      nextSemestre: nextSem,
+      nextGrupo,
+      eligible: true,
+    });
+  }
+
+  return {
+    targetPeriodo: parityInfo.periodo,
+    parityInfo,
+    eligibleItems,
+    skippedItems,
+  };
+}
+
+/**
+ * Aplica la promoción de semestre (+1) y grupo (ej. 101 -> 201) para los alumnos elegibles
+ * del periodo seleccionado, en `public.profiles` (o almacenamiento local en modo demo).
+ */
+export async function promoteStudentsToNextSemester(targetPeriodo: string): Promise<{
+  ok: boolean;
+  promotedCount: number;
+  skippedCount: number;
+  error?: string;
+}> {
+  const isRealSession = await hasRealSupabaseSession();
+  const preview = await previewStudentSemesterPromotion(targetPeriodo);
+
+  if (preview.eligibleItems.length === 0) {
+    return {
+      ok: false,
+      promotedCount: 0,
+      skippedCount: preview.skippedItems.length,
+      error: `No hay estudiantes pendientes por avanzar hacia ${preview.parityInfo.periodo} (${preview.parityInfo.label}).`,
+    };
+  }
+
+  let promotedCount = 0;
+  let firstError: string | undefined;
+
+  if (isRealSession) {
+    for (const item of preview.eligibleItems) {
+      if (!UUID_REGEX.test(item.studentId)) continue;
+      try {
+        const { data, error } = await supabase
+          .from("profiles")
+          .update({
+            semestre: item.nextSemestre,
+            grupo: item.nextGrupo,
+          })
+          .eq("id", item.studentId)
+          .select();
+
+        if (error) {
+          if (!firstError) firstError = error.message;
+        } else if (data && data.length > 0) {
+          promotedCount += 1;
+        } else if (!firstError) {
+          firstError =
+            "No se pudo actualizar algún estudiante en profiles (verifica permisos RLS).";
+        }
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : "Error al promover estudiante.";
+        }
+      }
+    }
+
+    if (promotedCount === 0 && firstError) {
+      return {
+        ok: false,
+        promotedCount: 0,
+        skippedCount: preview.skippedItems.length,
+        error: firstError,
+      };
+    }
+
+    return {
+      ok: true,
+      promotedCount,
+      skippedCount: preview.skippedItems.length,
+      error: firstError,
+    };
+  }
+
+  // Modo demo local
+  const promoMap = new Map(preview.eligibleItems.map((item) => [item.studentId, item]));
+  const localStudents = readLocal<TutorStudentItem>(DEMO_STUDENTS_KEY, SEED_STUDENTS_DEMO);
+  const updatedLocal = localStudents.map((st) => {
+    const promo = promoMap.get(st.id);
+    if (!promo) return st;
+    promotedCount += 1;
+    return {
+      ...st,
+      semestre: String(promo.nextSemestre),
+      grupo: promo.nextGrupo,
+    };
+  });
+  writeLocal(DEMO_STUDENTS_KEY, updatedLocal);
+
+  return {
+    ok: true,
+    promotedCount,
+    skippedCount: preview.skippedItems.length,
+  };
 }
 
 /**

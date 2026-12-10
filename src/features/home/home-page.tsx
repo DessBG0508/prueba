@@ -184,8 +184,11 @@ export function HomePage() {
                     Aviso del Área de Tutorías
                   </p>
                   <p className="text-sm font-semibold text-foreground leading-relaxed">
-                    Tienes una canalización pendiente del área de tutorías. Motivo:{" "}
-                    {pendingCanalizaciones[0].motivo}. Prioridad:{" "}
+                    Tienes una canalización pendiente del área de tutorías.
+                    {pendingCanalizaciones[0].motivo.replace(/\.+/g, "").trim()
+                      ? ` Motivo: ${pendingCanalizaciones[0].motivo}.`
+                      : ""}{" "}
+                    Prioridad:{" "}
                     <span className="capitalize font-bold">
                       {pendingCanalizaciones[0].prioridad}
                     </span>

@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
+  ArrowUpRight,
   CalendarRange,
   CheckCircle2,
   ClipboardList,
   Copy,
+  GraduationCap,
   Grid3X3,
   Plus,
   RefreshCw,
@@ -48,14 +50,18 @@ import {
   getAllTutorGroupAssignments,
   getCanalizaciones,
   getCoordinadorProfilesDiagnostic,
+  getPeriodoParityInfo,
   getPreviousPeriodo,
   getTutorProfiles,
+  previewStudentSemesterPromotion,
+  promoteStudentsToNextSemester,
   promoteUserToTutor,
   saveBulkTutorAssignments,
   updateStudentAcademicGroup,
   updateTutorAssignment,
   type CanalizacionEstado,
   type CanalizacionRecord,
+  type StudentPromotionPreview,
   type TutorGrupoAssignment,
   type TutorProfile,
   type TutorStudentItem,
@@ -146,9 +152,16 @@ export function TutoresAsignacionPanel({
   const [gridCareerFilter, setGridCareerFilter] = useState<string>("all");
   const [gridSemesterFilter, setGridSemesterFilter] = useState<string>("all");
   const [gridOnlyUnassigned, setGridOnlyUnassigned] = useState(false);
+  const [gridOnlyPeriodParity, setGridOnlyPeriodParity] = useState(true);
   const [gridSelections, setGridSelections] = useState<Record<string, string>>({});
   const [extraGroups, setExtraGroups] = useState<GridRowItem[]>([]);
   const [isSavingBulk, setIsSavingBulk] = useState(false);
+
+  // Promoción automática de semestre y grupo por periodo
+  const [showPromoteDialog, setShowPromoteDialog] = useState(false);
+  const [promotionPreview, setPromotionPreview] = useState<StudentPromotionPreview | null>(null);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [isPromotingStudents, setIsPromotingStudents] = useState(false);
 
   // Modal Agregar / Promover Tutor
   const [showAddTutorModal, setShowAddTutorModal] = useState(false);
@@ -222,6 +235,17 @@ export function TutoresAsignacionPanel({
   }, [allAsignaciones, selectedPeriodo]);
 
   const previousPeriodo = useMemo(() => getPreviousPeriodo(selectedPeriodo), [selectedPeriodo]);
+  const periodoInfo = useMemo(() => getPeriodoParityInfo(selectedPeriodo), [selectedPeriodo]);
+
+  useEffect(() => {
+    if (
+      gridOnlyPeriodParity &&
+      gridSemesterFilter !== "all" &&
+      !periodoInfo.semestres.includes(gridSemesterFilter)
+    ) {
+      setGridSemesterFilter("all");
+    }
+  }, [gridOnlyPeriodParity, gridSemesterFilter, periodoInfo]);
 
   // Asignaciones del periodo seleccionado
   const periodAssignments = useMemo(() => {
@@ -240,6 +264,17 @@ export function TutoresAsignacionPanel({
     () => periodAssignments.filter((a) => a.activo !== false),
     [periodAssignments],
   );
+
+  // Mapa 1 tutor -> 1 grupo activo en el periodo seleccionado
+  const activeTutorAssignmentMap = useMemo(() => {
+    const map = new Map<string, TutorGrupoAssignment>();
+    for (const a of activePeriodAssignments) {
+      if (!map.has(a.tutor_id)) {
+        map.set(a.tutor_id, a);
+      }
+    }
+    return map;
+  }, [activePeriodAssignments]);
 
   const visiblePeriodAssignments = useMemo(
     () => (showInactiveRows ? periodAssignments : activePeriodAssignments),
@@ -294,12 +329,17 @@ export function TutoresAsignacionPanel({
         }
       }
 
+      const usedTutorIdsInGrid = new Set<string>();
+
       sourceAssignments
         .filter((a) => a.activo !== false)
         .forEach((a) => {
           const semClean = String(a.semestre || "1").replace(/\D/g, "") || "1";
           const k = makeGridKey(a.carrera, semClean, a.grupo);
-          nextSelections[k] = a.tutor_id;
+          if (!nextSelections[k] && !usedTutorIdsInGrid.has(a.tutor_id)) {
+            nextSelections[k] = a.tutor_id;
+            usedTutorIdsInGrid.add(a.tutor_id);
+          }
           if (!standardSet.has(k) && !seenExtraKeys.has(k)) {
             seenExtraKeys.add(k);
             extras.push({
@@ -311,15 +351,16 @@ export function TutoresAsignacionPanel({
           }
         });
 
-      // Prellenar celdas sin asignar cuando el perfil del tutor ya indica carrera, semestre y grupo
+      // Prellenar celdas sin asignar cuando el perfil del tutor ya indica carrera, semestre y grupo (sin repetir tutor)
       tutorRows.forEach((t) => {
         if (!t.carrera || t.carrera === "Sin asignar" || !t.grupo || t.grupo === "Sin asignar") {
           return;
         }
         const semClean = String(t.semestre || "1").replace(/\D/g, "") || "1";
         const k = makeGridKey(t.carrera, semClean, t.grupo);
-        if (!nextSelections[k]) {
+        if (!nextSelections[k] && !usedTutorIdsInGrid.has(t.id)) {
           nextSelections[k] = t.id;
+          usedTutorIdsInGrid.add(t.id);
         }
         if (!standardSet.has(k) && !seenExtraKeys.has(k)) {
           seenExtraKeys.add(k);
@@ -398,12 +439,53 @@ export function TutoresAsignacionPanel({
 
   const filteredGridRows = useMemo(() => {
     return allGridRows.filter((row) => {
+      const isPA =
+        row.carrera.trim().toUpperCase() === "PA" || row.grupo.trim().toUpperCase() === "PA";
+      if (
+        gridOnlyPeriodParity &&
+        periodoInfo.parity !== "todos" &&
+        !isPA &&
+        !periodoInfo.semestres.includes(row.semestre)
+      ) {
+        return false;
+      }
       if (gridCareerFilter !== "all" && row.carrera !== gridCareerFilter) return false;
       if (gridSemesterFilter !== "all" && row.semestre !== gridSemesterFilter) return false;
       if (gridOnlyUnassigned && gridSelections[row.key]) return false;
       return true;
     });
-  }, [allGridRows, gridCareerFilter, gridSemesterFilter, gridOnlyUnassigned, gridSelections]);
+  }, [
+    allGridRows,
+    gridOnlyPeriodParity,
+    periodoInfo,
+    gridCareerFilter,
+    gridSemesterFilter,
+    gridOnlyUnassigned,
+    gridSelections,
+  ]);
+
+  const gridRowMetaMap = useMemo(() => {
+    const map = new Map<string, GridRowItem>();
+    for (const r of allGridRows) {
+      map.set(r.key, r);
+    }
+    return map;
+  }, [allGridRows]);
+
+  const gridTutorUsedMap = useMemo(() => {
+    const map = new Map<string, { rowKey: string; label: string }>();
+    for (const [rKey, tId] of Object.entries(gridSelections)) {
+      if (!tId) continue;
+      if (!map.has(tId)) {
+        const meta = gridRowMetaMap.get(rKey);
+        map.set(tId, {
+          rowKey: rKey,
+          label: meta ? `${meta.grupo} (${meta.carrera})` : rKey,
+        });
+      }
+    }
+    return map;
+  }, [gridSelections, gridRowMetaMap]);
 
   const selectedGridEntries = useMemo(() => {
     return allGridRows
@@ -661,12 +743,44 @@ export function TutoresAsignacionPanel({
   };
 
   const handleOpenQuickAssign = () => {
-    setQuickTutorId(tutores[0]?.id || "");
+    const firstAvailableTutor = tutores.find((t) => !activeTutorAssignmentMap.has(t.id));
+    setQuickTutorId(firstAvailableTutor?.id || "");
     setQuickCarrera("PA");
     setQuickCustomCarrera("");
-    setQuickSemestre("1");
+    setQuickSemestre(periodoInfo.semestres[0] || "1");
     setQuickGrupo("PA");
     setShowQuickAssignModal(true);
+  };
+
+  const handleOpenPromoteDialog = async () => {
+    setShowPromoteDialog(true);
+    setIsLoadingPreview(true);
+    try {
+      const preview = await previewStudentSemesterPromotion(selectedPeriodo);
+      setPromotionPreview(preview);
+    } catch {
+      toast.error("No se pudo calcular el avance de semestre para los estudiantes.");
+    } finally {
+      setIsLoadingPreview(false);
+    }
+  };
+
+  const handleConfirmPromoteStudents = async () => {
+    setIsPromotingStudents(true);
+    try {
+      const res = await promoteStudentsToNextSemester(selectedPeriodo);
+      if (!res.ok) {
+        toast.error(res.error || "No se pudo aplicar el avance de semestre.");
+        return;
+      }
+      toast.success(
+        `Se avanzaron ${res.promotedCount} estudiante(s) al siguiente semestre para el periodo ${selectedPeriodo}.`,
+      );
+      setShowPromoteDialog(false);
+      await loadAll();
+    } finally {
+      setIsPromotingStudents(false);
+    }
   };
 
   const handleSubmitQuickAssign = async () => {
@@ -725,28 +839,39 @@ export function TutoresAsignacionPanel({
     setIsSyncingFromProfiles(true);
     try {
       let synced = 0;
+      let skippedDuplicate = 0;
       let firstError: string | undefined;
+
+      const usedTutorIds = new Set(activePeriodAssignments.map((a) => a.tutor_id));
+      const usedGroupKeys = new Set(
+        activePeriodAssignments.map(
+          (a) => `${a.carrera.trim().toLowerCase()}|${a.grupo.trim().toLowerCase()}`,
+        ),
+      );
 
       for (const t of candidates) {
         const semClean = String(t.semestre || "1").replace(/\D/g, "") || "1";
-        const alreadyAssigned = activePeriodAssignments.some(
-          (a) =>
-            a.tutor_id === t.id &&
-            a.carrera.trim().toLowerCase() === (t.carrera || "").trim().toLowerCase() &&
-            a.grupo.trim().toLowerCase() === (t.grupo || "").trim().toLowerCase(),
-        );
-        if (alreadyAssigned) continue;
+        const careerClean = (t.carrera || TESH_TUTORIAS_CARRERAS[0]).trim();
+        const grupoClean = (t.grupo || "101").trim();
+        const gKey = `${careerClean.toLowerCase()}|${grupoClean.toLowerCase()}`;
+
+        if (usedTutorIds.has(t.id) || usedGroupKeys.has(gKey)) {
+          skippedDuplicate += 1;
+          continue;
+        }
 
         const res = await assignTutorToGroup({
           tutor_id: t.id,
           tutor_nombre: t.nombre,
-          carrera: t.carrera || TESH_TUTORIAS_CARRERAS[0],
+          carrera: careerClean,
           semestre: semClean,
-          grupo: t.grupo || "101",
+          grupo: grupoClean,
           periodo: selectedPeriodo,
         });
         if (res.ok) {
           synced += 1;
+          usedTutorIds.add(t.id);
+          usedGroupKeys.add(gKey);
         } else if (!firstError) {
           firstError = res.error;
         }
@@ -759,6 +884,10 @@ export function TutoresAsignacionPanel({
         await loadAll();
       } else if (firstError) {
         toast.error(firstError);
+      } else if (skippedDuplicate > 0) {
+        toast.info(
+          "Los tutores o grupos del perfil ya cuentan con una asignación activa en este periodo (1 tutor por grupo).",
+        );
       } else {
         toast.info("Todos los tutores con grupo en su perfil ya están asignados en este periodo.");
       }
@@ -1023,9 +1152,25 @@ export function TutoresAsignacionPanel({
                 >
                   {activePeriodAssignments.length} activas en {selectedPeriodo}
                 </Badge>
+                <Badge
+                  variant="outline"
+                  className="border-indigo-200 bg-indigo-50/70 text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-200 font-semibold"
+                >
+                  {periodoInfo.monthsLabel} · {periodoInfo.label}
+                </Badge>
                 <Badge variant="outline" className="font-semibold text-muted-foreground">
                   {tutores.length} tutores con rol=&apos;tutor&apos;
                 </Badge>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleOpenPromoteDialog}
+                  className="rounded-xl border-emerald-500/40 bg-emerald-50/60 text-emerald-800 hover:bg-emerald-100/70 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300 text-xs font-bold h-7.5"
+                >
+                  <GraduationCap className="mr-1.5 size-3.5" />
+                  Avanzar semestre de alumnos ({selectedPeriodo})
+                </Button>
                 {previousPeriodHasAssignments && (
                   <span className="text-[11px] text-muted-foreground">
                     Al copiar o guardar nuevas asignaciones, las del periodo anterior se marcan
@@ -1124,11 +1269,22 @@ export function TutoresAsignacionPanel({
                                   {asig.tutor_nombre || asig.tutor_id}
                                 </option>
                               )}
-                              {tutores.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.nombre}
-                                </option>
-                              ))}
+                              {tutores.map((t) => {
+                                const assignedElsewhere = activePeriodAssignments.find(
+                                  (other) => other.tutor_id === t.id && other.id !== asig.id,
+                                );
+                                const isBlocked = Boolean(
+                                  assignedElsewhere && t.id !== asig.tutor_id,
+                                );
+                                return (
+                                  <option key={t.id} value={t.id} disabled={isBlocked}>
+                                    {t.nombre}
+                                    {isBlocked && assignedElsewhere
+                                      ? ` — Ya asignado a ${assignedElsewhere.grupo} (${assignedElsewhere.carrera})`
+                                      : ""}
+                                  </option>
+                                );
+                              })}
                             </select>
                           </TableCell>
                           <TableCell>
@@ -1184,8 +1340,8 @@ export function TutoresAsignacionPanel({
                       Asignación Masiva por Carrera, Semestre y Grupo ({selectedPeriodo})
                     </h3>
                     <p className="text-xs text-muted-foreground">
-                      Precargado con las 7 carreras del TESH y semestres 1º al 9º. Selecciona el
-                      tutor para cada grupo y guarda todo en una sola operación.
+                      {periodoInfo.monthsLabel} · {periodoInfo.label}. Regla institucional: cada
+                      tutor solo puede asignarse a un grupo por periodo.
                     </p>
                   </div>
                 </div>
@@ -1292,8 +1448,15 @@ export function TutoresAsignacionPanel({
                     onChange={(e) => setGridSemesterFilter(e.target.value)}
                     className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
                   >
-                    <option value="all">Todos los semestres (1º–9º)</option>
-                    {SEMESTRES.map((s) => (
+                    <option value="all">
+                      {gridOnlyPeriodParity && periodoInfo.parity !== "todos"
+                        ? `Semestres del periodo (${periodoInfo.semestres.map((s) => `${s}º`).join(", ")})`
+                        : "Todos los semestres (1º–9º)"}
+                    </option>
+                    {(gridOnlyPeriodParity && periodoInfo.parity !== "todos"
+                      ? periodoInfo.semestres
+                      : SEMESTRES
+                    ).map((s) => (
                       <option key={s} value={s}>
                         {s}º Semestre
                       </option>
@@ -1317,7 +1480,19 @@ export function TutoresAsignacionPanel({
                   </select>
                 </div>
 
-                <div className="flex items-end pb-1">
+                <div className="flex flex-col justify-end gap-1.5 pb-1">
+                  {periodoInfo.parity !== "todos" && (
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-foreground cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={gridOnlyPeriodParity}
+                        onChange={(e) => setGridOnlyPeriodParity(e.target.checked)}
+                        className="rounded border-border accent-[#1B198F]"
+                      />
+                      Solo semestres del periodo (
+                      {periodoInfo.parity === "par" ? "Pares" : "Impares"})
+                    </label>
+                  )}
                   <label className="inline-flex items-center gap-2 text-xs font-semibold text-foreground cursor-pointer">
                     <input
                       type="checkbox"
@@ -1381,6 +1556,15 @@ export function TutoresAsignacionPanel({
                                 value={selectedTutorId}
                                 onChange={(e) => {
                                   const val = e.target.value;
+                                  if (val) {
+                                    const usedElsewhere = gridTutorUsedMap.get(val);
+                                    if (usedElsewhere && usedElsewhere.rowKey !== row.key) {
+                                      toast.error(
+                                        `Ese tutor ya está asignado a ${usedElsewhere.label}. Quítalo de allá primero.`,
+                                      );
+                                      return;
+                                    }
+                                  }
                                   setGridSelections((prev) => {
                                     const next = { ...prev };
                                     if (!val) {
@@ -1394,11 +1578,39 @@ export function TutoresAsignacionPanel({
                                 className="w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
                               >
                                 <option value="">— Sin tutor asignado —</option>
-                                {tutores.map((t) => (
-                                  <option key={t.id} value={t.id}>
-                                    {t.nombre} {t.matricula ? `(${t.matricula})` : ""}
-                                  </option>
-                                ))}
+                                {tutores.map((t) => {
+                                  const usedEntry = gridTutorUsedMap.get(t.id);
+                                  const isUsedElsewhere = Boolean(
+                                    usedEntry && usedEntry.rowKey !== row.key,
+                                  );
+                                  const outsideActive = activeTutorAssignmentMap.get(t.id);
+                                  const outsideKey = outsideActive
+                                    ? makeGridKey(
+                                        outsideActive.carrera,
+                                        String(outsideActive.semestre || "1").replace(/\D/g, "") ||
+                                          "1",
+                                        outsideActive.grupo,
+                                      )
+                                    : "";
+                                  const isOutsideBlocked =
+                                    !isUsedElsewhere &&
+                                    Boolean(
+                                      outsideActive &&
+                                      outsideKey !== row.key &&
+                                      t.id !== selectedTutorId,
+                                    );
+                                  const disabled = isUsedElsewhere || isOutsideBlocked;
+                                  return (
+                                    <option key={t.id} value={t.id} disabled={disabled}>
+                                      {t.nombre} {t.matricula ? `(${t.matricula})` : ""}
+                                      {isUsedElsewhere && usedEntry
+                                        ? ` — Ya en ${usedEntry.label}`
+                                        : isOutsideBlocked && outsideActive
+                                          ? ` — Ya en ${outsideActive.grupo}`
+                                          : ""}
+                                    </option>
+                                  );
+                                })}
                               </select>
                             </TableCell>
                           </TableRow>
@@ -1453,14 +1665,24 @@ export function TutoresAsignacionPanel({
               </div>
               <div>
                 <h3 className="text-base font-bold text-foreground">
-                  Gestión de Estudiantes y Recursamiento
+                  Gestión de Estudiantes, Avance de Semestre y Recursamiento
                 </h3>
                 <p className="text-xs text-muted-foreground">
-                  Busca por nombre o matrícula para reubicar a un estudiante en su nueva carrera,
-                  semestre y grupo. El cambio actualiza automáticamente las listas del tutor.
+                  Avanza automáticamente los semestres al iniciar periodo ({periodoInfo.monthsLabel}
+                  ) o reubica manualmente a un estudiante que recursa con &quot;Cambiar grupo&quot;.
                 </p>
               </div>
             </div>
+
+            <Button
+              type="button"
+              size="sm"
+              onClick={handleOpenPromoteDialog}
+              className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold h-9 shrink-0"
+            >
+              <GraduationCap className="mr-1.5 size-4" />
+              Avanzar semestre ({selectedPeriodo})
+            </Button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -2033,7 +2255,7 @@ export function TutoresAsignacionPanel({
           <div className="space-y-4 py-1">
             <div className="space-y-1.5">
               <Label htmlFor="quick-tutor-select" className="text-xs font-bold">
-                Tutor
+                Tutor (1 grupo activo por periodo)
               </Label>
               <select
                 id="quick-tutor-select"
@@ -2041,13 +2263,25 @@ export function TutoresAsignacionPanel({
                 onChange={(e) => setQuickTutorId(e.target.value)}
                 className="w-full rounded-xl border border-border bg-background px-3 py-2 text-xs sm:text-sm font-semibold text-foreground focus:border-[#1B198F] focus:outline-none"
               >
-                <option value="">— Selecciona un tutor —</option>
-                {tutores.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.nombre} {t.matricula ? `(${t.matricula})` : ""}
-                  </option>
-                ))}
+                <option value="">— Selecciona un tutor disponible —</option>
+                {tutores.map((t) => {
+                  const existingAsig = activeTutorAssignmentMap.get(t.id);
+                  return (
+                    <option key={t.id} value={t.id} disabled={Boolean(existingAsig)}>
+                      {t.nombre} {t.matricula ? `(${t.matricula})` : ""}
+                      {existingAsig
+                        ? ` — Ya asignado a ${existingAsig.grupo} (${existingAsig.carrera})`
+                        : ""}
+                    </option>
+                  );
+                })}
               </select>
+              {tutores.length > 0 && tutores.every((t) => activeTutorAssignmentMap.has(t.id)) && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                  Todos los tutores ya tienen un grupo activo en {selectedPeriodo}. Desactiva uno en
+                  la tabla superior o agrega un tutor nuevo si necesitas cubrir otro grupo.
+                </p>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -2136,6 +2370,131 @@ export function TutoresAsignacionPanel({
             >
               <Save className="mr-1.5 size-3.5" />
               {isSavingQuickAssign ? "Asignando..." : "Guardar asignación"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal: Avanzar semestre y grupo de estudiantes según paridad del periodo */}
+      <Dialog
+        open={showPromoteDialog}
+        onOpenChange={(open) => {
+          if (!open && !isPromotingStudents) setShowPromoteDialog(false);
+        }}
+      >
+        <DialogContent className="sm:max-w-xl rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold text-[#1B198F] dark:text-foreground flex items-center gap-2">
+              <GraduationCap className="size-4.5 text-emerald-600" />
+              Avanzar Semestre y Grupo — Periodo {selectedPeriodo}
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              {periodoInfo.monthsLabel} · {periodoInfo.label}. Se actualiza automáticamente semestre
+              +1 y el prefijo del grupo (ej. 101 → 201, 302 → 402) solo en alumnos cuyo semestre
+              actual corresponda al periodo anterior.
+            </DialogDescription>
+          </DialogHeader>
+
+          {isLoadingPreview ? (
+            <div className="py-8 text-center text-xs text-muted-foreground">
+              Calculando vista previa de estudiantes elegibles...
+            </div>
+          ) : promotionPreview ? (
+            <div className="space-y-4 py-1">
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 dark:border-emerald-900 dark:bg-emerald-950/30 p-3">
+                  <span className="font-bold text-emerald-800 dark:text-emerald-300">
+                    {promotionPreview.eligibleItems.length} estudiante(s) a avanzar
+                  </span>
+                  <p className="text-[11px] text-emerald-700/80 dark:text-emerald-200/80 mt-0.5">
+                    Pasarán al siguiente semestre y grupo.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-border bg-muted/30 p-3">
+                  <span className="font-bold text-foreground">
+                    {promotionPreview.skippedItems.length} sin cambios
+                  </span>
+                  <p className="text-[11px] text-muted-foreground mt-0.5">
+                    Ya están en la paridad destino, cursan 9º o pertenecen a PA.
+                  </p>
+                </div>
+              </div>
+
+              {promotionPreview.eligibleItems.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border bg-muted/20 p-5 text-center text-xs text-muted-foreground">
+                  Todos los estudiantes ya están actualizados para{" "}
+                  <strong>{selectedPeriodo}</strong> ({periodoInfo.label}), o pertenecen a 9º / PA.
+                  Si cambias el selector superior a otro periodo (ej. 2027-1), podrás avanzar los
+                  grupos correspondientes.
+                </div>
+              ) : (
+                <div className="rounded-xl border border-border max-h-64 overflow-y-auto">
+                  <Table>
+                    <TableHeader className="sticky top-0 bg-muted/90 backdrop-blur-xs">
+                      <TableRow>
+                        <TableHead className="text-xs font-bold">Estudiante</TableHead>
+                        <TableHead className="text-xs font-bold">Actual</TableHead>
+                        <TableHead className="text-xs font-bold">Nuevo</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {promotionPreview.eligibleItems.map((item) => (
+                        <TableRow key={item.studentId}>
+                          <TableCell className="text-xs font-semibold text-foreground">
+                            <div>{item.nombre}</div>
+                            <div className="text-[10px] text-muted-foreground font-mono">
+                              {item.matricula} · {item.carrera}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
+                            {item.currentSemestre}º ({item.currentGrupo})
+                          </TableCell>
+                          <TableCell className="text-xs font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1">
+                              <ArrowUpRight className="size-3.5" />
+                              {item.nextSemestre}º ({item.nextGrupo})
+                            </span>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+
+              <p className="text-[11px] text-muted-foreground">
+                Nota: Los alumnos que repiten o recursan materias pueden ajustarse de forma
+                individual en cualquier momento desde la pestaña <strong>Estudiantes</strong> con el
+                botón <strong>Cambiar grupo</strong>.
+              </p>
+            </div>
+          ) : null}
+
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isPromotingStudents}
+              onClick={() => setShowPromoteDialog(false)}
+              className="rounded-xl text-xs font-semibold"
+            >
+              Cerrar
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                isPromotingStudents ||
+                isLoadingPreview ||
+                !promotionPreview ||
+                promotionPreview.eligibleItems.length === 0
+              }
+              onClick={handleConfirmPromoteStudents}
+              className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+            >
+              <CheckCircle2 className="mr-1.5 size-3.5" />
+              {isPromotingStudents
+                ? "Aplicando avance..."
+                : `Confirmar avance (${promotionPreview?.eligibleItems.length ?? 0})`}
             </Button>
           </DialogFooter>
         </DialogContent>

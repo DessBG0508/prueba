@@ -739,7 +739,10 @@ export function CitasPage() {
                 disponible.
               </p>
               <p className="text-xs text-muted-foreground">
-                Motivo: {pendingCanalizaciones[0].motivo} • Prioridad:{" "}
+                {pendingCanalizaciones[0].motivo.replace(/\.+/g, "").trim()
+                  ? `Motivo: ${pendingCanalizaciones[0].motivo} • `
+                  : ""}
+                Prioridad:{" "}
                 <span className="capitalize font-semibold">
                   {pendingCanalizaciones[0].prioridad}
                 </span>
